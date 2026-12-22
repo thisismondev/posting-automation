@@ -1,3 +1,4 @@
 aset/
 __pycache__/
 *.py[cod]
+.env
