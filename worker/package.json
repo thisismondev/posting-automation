@@ -1,0 +1,19 @@
+{
+  "name": "posting-misi-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/index.ts --bundle --format=esm --target=es2022 --sourcemap=external --outfile=dist/index.js",
+    "dev": "cf dev",
+    "deploy": "cf deploy",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260301.0",
+    "cf": "latest",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}

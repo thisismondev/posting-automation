@@ -2,3 +2,9 @@ aset/
 __pycache__/
 *.py[cod]
 .env
+worker/node_modules/
+worker/.wrangler/
+worker/.cf/
+worker/.dev.vars
+worker/secrets.json
+worker/dist/
