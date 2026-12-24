@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: posting-misi-renderer
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: VIDEO_WIDTH
+        value: "1080"
+      - key: VIDEO_HEIGHT
+        value: "1920"
+      - key: FFMPEG_PRESET
+        value: superfast
+      - key: FFMPEG_THREADS
+        value: "1"
+      - key: ZOOM_SUPERSAMPLE
+        value: "1.0"
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: WORKER_BASE_URL
+        sync: false
+      - key: WORKER_CALLBACK_SECRET
+        sync: false

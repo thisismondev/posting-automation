@@ -17,12 +17,47 @@ ENV_PATH = BASE_DIR / ".env"
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 MAX_PHOTOS = 2
 
-VIDEO_WIDTH = 1080
-VIDEO_HEIGHT = 1920
-VIDEO_FPS = 30
-VIDEO_DURATION = 15
-AUDIO_FADE_OUT_DURATION = 1
-ZOOM_INCREMENT = 0.15  # Slow zoom-in dari 1.00x ke 1.15x selama 15 detik
+
+def _env_int(name: str, default: int, min_value: int = 0) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+        return max(min_value, value)
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float, min_value: float = 0.0) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+        return max(min_value, value)
+    except ValueError:
+        return default
+
+
+def _env_str(name: str, default: str) -> str:
+    raw = os.getenv(name, "").strip()
+    return raw if raw else default
+
+
+def _even(value: int) -> int:
+    return value if value % 2 == 0 else value - 1
+
+
+VIDEO_WIDTH = _even(_env_int("VIDEO_WIDTH", 1080, 360))
+VIDEO_HEIGHT = _even(_env_int("VIDEO_HEIGHT", 1920, 640))
+VIDEO_FPS = _env_int("VIDEO_FPS", 30, 15)
+VIDEO_DURATION = _env_int("VIDEO_DURATION", 15, 3)
+AUDIO_FADE_OUT_DURATION = min(_env_int("AUDIO_FADE_OUT_DURATION", 1, 0), max(0, VIDEO_DURATION - 1))
+ZOOM_INCREMENT = _env_float("ZOOM_INCREMENT", 0.15, 0.0)  # Slow zoom-in dari 1.00x ke 1.15x
+ZOOM_SUPERSAMPLE = _env_float("ZOOM_SUPERSAMPLE", 1.5, 1.0)
+FFMPEG_PRESET = _env_str("FFMPEG_PRESET", "veryfast")
+FFMPEG_THREADS = _env_int("FFMPEG_THREADS", 0, 0)
 
 
 @dataclass(frozen=True)

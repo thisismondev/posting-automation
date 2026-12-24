@@ -5,25 +5,79 @@ import {
   createJob,
   getLatestJob,
   getUserSession,
+  promoteWakingSessionToAskDrive,
   updateJobResult,
   upsertUserSession,
 } from "./db.ts";
-import { listRepoAudioFiles, triggerRenderWorkflow } from "./github.ts";
 import {
   escapeHtml,
   extractDriveUrlAndOptionalHashtag,
   formatBytes,
   formatDuration,
   hasDriveUrl,
-  stripBuatPrefix,
   validateHashtag,
 } from "./parser.ts";
-import { HELP_TEXT, safeEditTelegramMessage, sendTelegramMessage } from "./telegram.ts";
-import type { JobFileMeta, TelegramUpdate, WorkerEnv } from "./types.ts";
+import { listRenderAudioFiles, pingRenderHealth, triggerRenderJob } from "./renderer.ts";
+import {
+  ASK_DRIVE_READY_HTML,
+  CALLBACK_CANCEL_FLOW,
+  CALLBACK_CHECK_WAKE,
+  CALLBACK_START_FLOW,
+  CANCEL_BUTTON_MARKUP,
+  HELP_TEXT,
+  START_AGAIN_BUTTON_MARKUP,
+  START_BUTTON_MARKUP,
+  WAKE_WAIT_BUTTON_MARKUP,
+  WELCOME_START_HTML,
+  answerCallbackQuery,
+  safeEditTelegramMessage,
+  sendTelegramMessage,
+} from "./telegram.ts";
+import type {
+  JobFileMeta,
+  TelegramCallbackQuery,
+  TelegramUpdate,
+  UserSessionRow,
+  WorkerEnv,
+} from "./types.ts";
+
+const WAKE_STALE_MS = 3 * 60 * 1000;
 
 function extractCommand(text: string): string | null {
   const match = /^\/([a-zA-Z0-9_]+)(?:@\w+)?\b/.exec(text.trim());
   return match ? match[1].toLowerCase() : null;
+}
+
+async function editOrSendHtml(
+  token: string,
+  chatId: string,
+  messageId: number | null,
+  text: string,
+  replyMarkup?: typeof START_BUTTON_MARKUP,
+): Promise<void> {
+  const edited = await safeEditTelegramMessage(token, chatId, messageId, text, "HTML", replyMarkup);
+  if (!edited) {
+    await sendTelegramMessage(token, chatId, text, "HTML", replyMarkup);
+  }
+}
+
+export async function notifySessionRenderReady(
+  env: WorkerEnv,
+  session: Pick<UserSessionRow, "user_id" | "chat_id" | "wake_message_id">,
+): Promise<boolean> {
+  const promoted = await promoteWakingSessionToAskDrive(env.DB, session.user_id);
+  if (!promoted) {
+    return false;
+  }
+
+  await editOrSendHtml(
+    env.TELEGRAM_BOT_TOKEN,
+    session.chat_id,
+    session.wake_message_id,
+    ASK_DRIVE_READY_HTML,
+    CANCEL_BUTTON_MARKUP,
+  );
+  return true;
 }
 
 async function promptForHashtag(
@@ -38,16 +92,17 @@ async function promptForHashtag(
     chatId,
     state: "ASK_HASHTAG",
     pendingDriveUrl: driveUrl,
+    wakeMessageId: null,
   });
 
   const prefix = replaced ? "🔄 Link Google Drive diperbarui!" : "🏷️ Link Google Drive diterima!";
   await sendTelegramMessage(
     env.TELEGRAM_BOT_TOKEN,
     chatId,
-    `${prefix}\n` +
-      "Sekarang masukkan <b>hashtag</b>-nya (contoh: <code>#JagaIndonesia #KawalDataKopdes</code>):\n" +
-      "<i>(Ketik /batal jika ingin membatalkan)</i>",
+    `${prefix}\n\n` +
+      "<b>Langkah 2/2:</b> Masukkan <b>hashtag</b>-nya (contoh: <code>#JagaIndonesia #KawalDataKopdes</code>):",
     "HTML",
+    CANCEL_BUTTON_MARKUP,
   );
 }
 
@@ -63,7 +118,7 @@ async function enqueueRenderJob(
   const statusMessageId = await sendTelegramMessage(
     env.TELEGRAM_BOT_TOKEN,
     chatId,
-    "⏳ Diterima! Memicu mesin render GitHub Actions (cold start ~20–45 detik)...",
+    "⏳ Mengirim permintaan ke mesin render...",
   );
 
   const jobId = crypto.randomUUID();
@@ -76,35 +131,60 @@ async function enqueueRenderJob(
     hashtag,
   });
 
-  try {
-    await triggerRenderWorkflow(env, jobId);
+  const dispatchResult = await triggerRenderJob(env, jobId);
+
+  if (dispatchResult.status === "accepted") {
     console.log(
       JSON.stringify({
-        message: "github workflow dispatched",
+        message: "render job dispatched",
         job_id: jobId,
+        queue_position: dispatchResult.queuePosition,
       }),
     );
-  } catch (error) {
-    const errMessage = error instanceof Error ? error.message : String(error);
-    console.error(
+    const statusText =
+      dispatchResult.queuePosition > 0
+        ? `⏳ Job masuk antrean mesin render (posisi #${dispatchResult.queuePosition}). Akan diproses otomatis...`
+        : "⚙️ Job diterima mesin render! Memulai proses generate...";
+    await safeEditTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, statusMessageId, statusText);
+    return;
+  }
+
+  if (dispatchResult.status === "cold_start_pending") {
+    console.log(
       JSON.stringify({
-        message: "github workflow dispatch failed",
+        message: "render job queued during cold start",
         job_id: jobId,
-        error: errMessage,
       }),
     );
-    await updateJobResult(env.DB, {
-      jobId,
-      status: "failed",
-      errorMessage: errMessage.slice(0, 1000),
-    });
     await safeEditTelegramMessage(
       env.TELEGRAM_BOT_TOKEN,
       chatId,
       statusMessageId,
-      `❌ Gagal memicu GitHub Actions:\n${errMessage.slice(0, 500)}`,
+      "⏳ Mesin render sempat idle dan sedang dibangunkan ulang...\n" +
+        "Job sudah tersimpan dan akan otomatis diproses begitu mesin aktif.",
     );
+    return;
   }
+
+  console.error(
+    JSON.stringify({
+      message: "render job dispatch failed",
+      job_id: jobId,
+      error: dispatchResult.message,
+    }),
+  );
+  await updateJobResult(env.DB, {
+    jobId,
+    status: "failed",
+    errorMessage: dispatchResult.message.slice(0, 1000),
+  });
+  await editOrSendHtml(
+    env.TELEGRAM_BOT_TOKEN,
+    chatId,
+    statusMessageId,
+    `❌ <b>Gagal mengirim job ke mesin render:</b>\n<code>${escapeHtml(dispatchResult.message.slice(0, 500))}</code>`,
+    START_AGAIN_BUTTON_MARKUP,
+  );
 }
 
 async function handleStatusCommand(env: WorkerEnv, chatId: string): Promise<void> {
@@ -146,7 +226,7 @@ async function handleStatusCommand(env: WorkerEnv, chatId: string): Promise<void
         : "";
 
     const errorLine = latest.error_message
-      ? `\n• Error: <code>${escapeHtml(latest.error_message.slice(0, 200))}</code>`
+      ? `\n• Error: <code>${escapeHtml(latest.error_message.slice(0, 250))}</code>`
       : "";
 
     latestSection =
@@ -159,40 +239,218 @@ async function handleStatusCommand(env: WorkerEnv, chatId: string): Promise<void
   await sendTelegramMessage(
     env.TELEGRAM_BOT_TOKEN,
     chatId,
-    `📊 <b>Status Bot (Cloudflare Workers)</b>\n• Kondisi: ${botState}\n\n${latestSection}`,
+    `📊 <b>Status Bot (Cloudflare + Render)</b>\n• Kondisi: ${botState}\n\n${latestSection}`,
     "HTML",
+    START_BUTTON_MARKUP,
   );
 }
 
 async function handleAudioCommand(env: WorkerEnv, chatId: string): Promise<void> {
-  try {
-    const audioFiles = await listRepoAudioFiles(env);
-    if (audioFiles.length === 0) {
-      await sendTelegramMessage(
-        env.TELEGRAM_BOT_TOKEN,
-        chatId,
-        "⚠️ Folder audio/ di repository belum memiliki file .mp3.",
-      );
-      return;
-    }
-
-    const lines = audioFiles
-      .map((item, idx) => `${idx + 1}. ${item.name} (${formatBytes(item.size)})`)
-      .join("\n");
-
+  const result = await listRenderAudioFiles(env);
+  if (result.status === "sleeping") {
     await sendTelegramMessage(
       env.TELEGRAM_BOT_TOKEN,
       chatId,
-      `🎵 <b>Daftar Audio MP3 di Repo (${audioFiles.length} file):</b>\n\n${escapeHtml(lines)}`,
+      "😴 <b>Mesin render sedang dalam mode idle.</b>\n" +
+        "Tekan tombol <b>🚀 Start</b> dulu untuk membangunkannya, lalu coba /audio lagi.",
       "HTML",
+      START_BUTTON_MARKUP,
     );
-  } catch (error) {
-    const errMsg = error instanceof Error ? error.message : String(error);
-    await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, `⚠️ ${errMsg}`);
+    return;
   }
+
+  if (result.status === "error") {
+    await sendTelegramMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      `⚠️ ${escapeHtml(result.message)}`,
+      "HTML",
+      START_BUTTON_MARKUP,
+    );
+    return;
+  }
+
+  if (result.files.length === 0) {
+    await sendTelegramMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      "⚠️ Folder audio/ di mesin render belum memiliki file .mp3.",
+      "HTML",
+      START_BUTTON_MARKUP,
+    );
+    return;
+  }
+
+  const lines = result.files
+    .map((item, idx) => `${idx + 1}. ${item.name} (${formatBytes(item.size)})`)
+    .join("\n");
+
+  await sendTelegramMessage(
+    env.TELEGRAM_BOT_TOKEN,
+    chatId,
+    `🎵 <b>Daftar Audio MP3 (${result.files.length} file):</b>\n\n${escapeHtml(lines)}`,
+    "HTML",
+    START_BUTTON_MARKUP,
+  );
+}
+
+async function handleStartWakeFlow(
+  env: WorkerEnv,
+  callbackQuery: TelegramCallbackQuery,
+): Promise<void> {
+  const userId = String(callbackQuery.from.id);
+  const chatId = String(callbackQuery.message?.chat.id ?? callbackQuery.from.id);
+
+  await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, callbackQuery.id, "Membangunkan mesin render...");
+
+  const wakeMsgId = await sendTelegramMessage(
+    env.TELEGRAM_BOT_TOKEN,
+    chatId,
+    "⏳ <b>Membangunkan mesin render dari mode idle...</b>\n" +
+      "Mohon tunggu sebentar (~30–50 detik jika sedang tidur).",
+    "HTML",
+    CANCEL_BUTTON_MARKUP,
+  );
+
+  await upsertUserSession(env.DB, {
+    userId,
+    chatId,
+    state: "WAKING_RENDER",
+    pendingDriveUrl: null,
+    wakeMessageId: wakeMsgId,
+  });
+
+  const wakeResult = await pingRenderHealth(env);
+
+  if (wakeResult.status === "ready") {
+    await notifySessionRenderReady(env, {
+      user_id: userId,
+      chat_id: chatId,
+      wake_message_id: wakeMsgId,
+    });
+    return;
+  }
+
+  if (wakeResult.status === "waking") {
+    await editOrSendHtml(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      wakeMsgId,
+      "⏳ <b>Mesin render masih dalam proses booting (cold start)...</b>\n" +
+        "Notifikasi siap akan muncul otomatis begitu mesin aktif.",
+      WAKE_WAIT_BUTTON_MARKUP,
+    );
+    return;
+  }
+
+  await clearUserSession(env.DB, userId);
+  await editOrSendHtml(
+    env.TELEGRAM_BOT_TOKEN,
+    chatId,
+    wakeMsgId,
+    `❌ <b>Gagal membangunkan mesin render:</b>\n<code>${escapeHtml(wakeResult.message)}</code>\n\n` +
+      "Silakan tekan <b>🚀 Start</b> untuk mencoba lagi.",
+    START_BUTTON_MARKUP,
+  );
+}
+
+async function handleCheckWakeCallback(
+  env: WorkerEnv,
+  callbackQuery: TelegramCallbackQuery,
+): Promise<void> {
+  const userId = String(callbackQuery.from.id);
+  const session = await getUserSession(env.DB, userId);
+
+  if (!session || session.state !== "WAKING_RENDER") {
+    await answerCallbackQuery(
+      env.TELEGRAM_BOT_TOKEN,
+      callbackQuery.id,
+      "Sesi tidak sedang menunggu mesin render.",
+    );
+    return;
+  }
+
+  const wakeResult = await pingRenderHealth(env, 10_000);
+  if (wakeResult.status === "ready") {
+    await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, callbackQuery.id, "✅ Mesin sudah siap!");
+    await notifySessionRenderReady(env, session);
+    return;
+  }
+
+  if (wakeResult.status === "waking") {
+    await answerCallbackQuery(
+      env.TELEGRAM_BOT_TOKEN,
+      callbackQuery.id,
+      "⏳ Masih booting, mohon tunggu sebentar...",
+    );
+    return;
+  }
+
+  await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, callbackQuery.id, "❌ Gagal membangunkan mesin.");
+  await clearUserSession(env.DB, userId);
+  await editOrSendHtml(
+    env.TELEGRAM_BOT_TOKEN,
+    session.chat_id,
+    session.wake_message_id,
+    `❌ <b>Gagal membangunkan mesin render:</b>\n<code>${escapeHtml(wakeResult.message)}</code>\n\n` +
+      "Silakan tekan <b>🚀 Start</b> untuk mencoba lagi.",
+    START_BUTTON_MARKUP,
+  );
+}
+
+async function handleCancelCallback(
+  env: WorkerEnv,
+  callbackQuery: TelegramCallbackQuery,
+): Promise<void> {
+  const userId = String(callbackQuery.from.id);
+  const chatId = String(callbackQuery.message?.chat.id ?? callbackQuery.from.id);
+  await clearUserSession(env.DB, userId);
+  await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, callbackQuery.id, "Dibatalkan.");
+  await editOrSendHtml(
+    env.TELEGRAM_BOT_TOKEN,
+    chatId,
+    callbackQuery.message?.message_id ?? null,
+    "❌ Proses dibatalkan.\n\nTekan tombol <b>🚀 Start</b> kapan saja untuk memulai lagi.",
+    START_BUTTON_MARKUP,
+  );
+}
+
+async function handleCallbackQuery(
+  callbackQuery: TelegramCallbackQuery,
+  env: WorkerEnv,
+): Promise<void> {
+  if (!isUserAuthorized(callbackQuery.from.id, env.ALLOWED_USER_IDS)) {
+    await answerCallbackQuery(
+      env.TELEGRAM_BOT_TOKEN,
+      callbackQuery.id,
+      "⛔ Akun Anda tidak memiliki izin.",
+    );
+    return;
+  }
+
+  const data = callbackQuery.data ?? "";
+  if (data === CALLBACK_START_FLOW) {
+    await handleStartWakeFlow(env, callbackQuery);
+    return;
+  }
+  if (data === CALLBACK_CHECK_WAKE) {
+    await handleCheckWakeCallback(env, callbackQuery);
+    return;
+  }
+  if (data === CALLBACK_CANCEL_FLOW) {
+    await handleCancelCallback(env, callbackQuery);
+    return;
+  }
+
+  await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, callbackQuery.id);
 }
 
 export async function handleTelegramUpdate(update: TelegramUpdate, env: WorkerEnv): Promise<void> {
+  if (update.callback_query) {
+    await handleCallbackQuery(update.callback_query, env);
+    return;
+  }
+
   const message = update.message;
   if (!message || !message.text) {
     return;
@@ -224,8 +482,26 @@ export async function handleTelegramUpdate(update: TelegramUpdate, env: WorkerEn
     return;
   }
 
-  if (command === "start" || command === "help") {
-    await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, HELP_TEXT, "HTML");
+  if (command === "start") {
+    await clearUserSession(env.DB, userId);
+    await sendTelegramMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      WELCOME_START_HTML,
+      "HTML",
+      START_BUTTON_MARKUP,
+    );
+    return;
+  }
+
+  if (command === "help") {
+    await sendTelegramMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      HELP_TEXT,
+      "HTML",
+      START_BUTTON_MARKUP,
+    );
     return;
   }
 
@@ -244,58 +520,67 @@ export async function handleTelegramUpdate(update: TelegramUpdate, env: WorkerEn
     await sendTelegramMessage(
       env.TELEGRAM_BOT_TOKEN,
       chatId,
-      removed ? "❌ Proses input dibatalkan." : "ℹ️ Tidak ada proses input yang sedang berjalan.",
+      removed
+        ? "❌ Proses dibatalkan.\n\nTekan tombol <b>🚀 Start</b> kapan saja untuk memulai lagi."
+        : "ℹ️ Tidak ada proses yang sedang berjalan.",
+      "HTML",
+      START_BUTTON_MARKUP,
     );
     return;
   }
 
-  if (command === "buat" || command === "generate") {
-    const rest = stripBuatPrefix(text);
-    if (rest) {
-      try {
-        const { driveUrl, hashtag } = extractDriveUrlAndOptionalHashtag(rest);
-        if (hashtag) {
-          await enqueueRenderJob(env, userId, chatId, driveUrl, hashtag);
-        } else {
-          await promptForHashtag(env, userId, chatId, driveUrl);
-        }
-      } catch (error) {
-        const errMsg = error instanceof Error ? error.message : String(error);
-        await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, `⚠️ ${errMsg}`);
-      }
-      return;
-    }
+  const session = await getUserSession(env.DB, userId);
 
-    await upsertUserSession(env.DB, {
-      userId,
-      chatId,
-      state: "ASK_DRIVE_URL",
-      pendingDriveUrl: null,
-    });
+  // Tidak sedang dalam sesi aktif: hilangkan input teks bebas, wajib lewat tombol Start
+  if (!session) {
     await sendTelegramMessage(
       env.TELEGRAM_BOT_TOKEN,
       chatId,
-      "📎 <b>Langkah 1/2:</b> Kirim <b>link folder Google Drive</b> yang ingin diproses.\n" +
-        "<i>(Ketik /batal kapan saja untuk membatalkan)</i>",
+      "👆 Tekan tombol <b>🚀 Start</b> terlebih dahulu untuk membangunkan mesin render sebelum mengirim link Google Drive.",
       "HTML",
+      START_BUTTON_MARKUP,
     );
     return;
   }
 
-  // Perintah tidak dikenal
+  // Perintah slash tidak dikenal di tengah sesi
   if (command !== null) {
     await sendTelegramMessage(
       env.TELEGRAM_BOT_TOKEN,
       chatId,
-      "⚠️ Perintah tidak dikenali. Ketik /help untuk melihat daftar perintah.",
+      "⚠️ Perintah tidak dikenali. Lanjutkan input saat ini atau tekan <b>❌ Batal</b>.",
+      "HTML",
+      CANCEL_BUTTON_MARKUP,
     );
     return;
   }
 
-  // Pesan teks biasa: cek apakah sedang dalam wizard 2 langkah
-  const session = await getUserSession(env.DB, userId);
+  if (session.state === "WAKING_RENDER") {
+    const updatedMs = Date.parse(session.updated_at);
+    const isStale = Number.isFinite(updatedMs) && Date.now() - updatedMs > WAKE_STALE_MS;
+    if (isStale) {
+      await clearUserSession(env.DB, userId);
+      await sendTelegramMessage(
+        env.TELEGRAM_BOT_TOKEN,
+        chatId,
+        "⚠️ Mesin render tidak merespons setelah 3 menit.\nSilakan tekan tombol <b>🚀 Start</b> untuk mencoba lagi.",
+        "HTML",
+        START_BUTTON_MARKUP,
+      );
+      return;
+    }
 
-  if (session?.state === "ASK_DRIVE_URL") {
+    await sendTelegramMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      "⏳ Mesin render masih sedang dibangunkan. Mohon tunggu sampai muncul notifikasi siap ya.",
+      "HTML",
+      WAKE_WAIT_BUTTON_MARKUP,
+    );
+    return;
+  }
+
+  if (session.state === "ASK_DRIVE_URL") {
     try {
       const { driveUrl, hashtag } = extractDriveUrlAndOptionalHashtag(text);
       if (hashtag) {
@@ -308,14 +593,15 @@ export async function handleTelegramUpdate(update: TelegramUpdate, env: WorkerEn
       await sendTelegramMessage(
         env.TELEGRAM_BOT_TOKEN,
         chatId,
-        `⚠️ ${errMsg}\n\nSilakan kirim ulang link folder Google Drive, atau ketik /batal.`,
+        `⚠️ ${escapeHtml(errMsg)}\n\nSilakan kirim ulang <b>link folder Google Drive</b>, atau tekan <b>❌ Batal</b>.`,
+        "HTML",
+        CANCEL_BUTTON_MARKUP,
       );
     }
     return;
   }
 
-  if (session?.state === "ASK_HASHTAG") {
-    // Jika user mengirim link Google Drive baru, perbarui linknya
+  if (session.state === "ASK_HASHTAG") {
     if (hasDriveUrl(text)) {
       try {
         const { driveUrl, hashtag } = extractDriveUrlAndOptionalHashtag(text);
@@ -329,7 +615,9 @@ export async function handleTelegramUpdate(update: TelegramUpdate, env: WorkerEn
         await sendTelegramMessage(
           env.TELEGRAM_BOT_TOKEN,
           chatId,
-          `⚠️ ${errMsg}\nSilakan kirim hashtag, atau ketik /batal.`,
+          `⚠️ ${escapeHtml(errMsg)}\nSilakan kirim hashtag, atau tekan <b>❌ Batal</b>.`,
+          "HTML",
+          CANCEL_BUTTON_MARKUP,
         );
       }
       return;
@@ -343,7 +631,9 @@ export async function handleTelegramUpdate(update: TelegramUpdate, env: WorkerEn
       await sendTelegramMessage(
         env.TELEGRAM_BOT_TOKEN,
         chatId,
-        `⚠️ ${errMsg}\nSilakan kirim hashtag atau ketik /batal.`,
+        `⚠️ ${escapeHtml(errMsg)}\nSilakan kirim hashtag atau tekan <b>❌ Batal</b>.`,
+        "HTML",
+        CANCEL_BUTTON_MARKUP,
       );
       return;
     }
@@ -353,29 +643,13 @@ export async function handleTelegramUpdate(update: TelegramUpdate, env: WorkerEn
       await sendTelegramMessage(
         env.TELEGRAM_BOT_TOKEN,
         chatId,
-        "⚠️ Sesi input tidak ditemukan. Silakan mulai ulang dengan /buat.",
+        "⚠️ Sesi input tidak ditemukan. Silakan mulai ulang dengan tombol <b>🚀 Start</b>.",
+        "HTML",
+        START_BUTTON_MARKUP,
       );
       return;
     }
 
     await enqueueRenderJob(env, userId, chatId, session.pending_drive_url, cleanHashtag);
-    return;
-  }
-
-  // Tidak sedang wizard: mendukung langsung tempel link Google Drive tanpa /buat
-  try {
-    const { driveUrl, hashtag } = extractDriveUrlAndOptionalHashtag(text);
-    if (hashtag) {
-      await enqueueRenderJob(env, userId, chatId, driveUrl, hashtag);
-    } else {
-      await promptForHashtag(env, userId, chatId, driveUrl);
-    }
-  } catch (error) {
-    const errMsg = error instanceof Error ? error.message : String(error);
-    await sendTelegramMessage(
-      env.TELEGRAM_BOT_TOKEN,
-      chatId,
-      `⚠️ ${errMsg}\n\nKetik /buat untuk memulai, atau langsung kirim link folder Google Drive.`,
-    );
   }
 }

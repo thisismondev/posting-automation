@@ -1,23 +1,20 @@
 export interface WorkerEnv {
   DB: D1Database;
-  GITHUB_OWNER: string;
-  GITHUB_REPO: string;
-  GITHUB_WORKFLOW_FILE: string;
-  GITHUB_REF: string;
+  RENDER_SERVICE_URL: string;
   TELEGRAM_BOT_TOKEN: string;
   TELEGRAM_WEBHOOK_SECRET: string;
   ALLOWED_USER_IDS?: string;
-  GITHUB_TOKEN: string;
   WORKER_CALLBACK_SECRET: string;
 }
 
-export type WizardState = "ASK_DRIVE_URL" | "ASK_HASHTAG";
+export type WizardState = "WAKING_RENDER" | "ASK_DRIVE_URL" | "ASK_HASHTAG";
 
 export interface UserSessionRow {
   user_id: string;
   chat_id: string;
   state: WizardState;
   pending_drive_url: string | null;
+  wake_message_id: number | null;
   updated_at: string;
 }
 
@@ -43,6 +40,15 @@ export interface JobRow {
   updated_at: string;
 }
 
+export interface InlineKeyboardButton {
+  text: string;
+  callback_data: string;
+}
+
+export interface InlineKeyboardMarkup {
+  inline_keyboard: InlineKeyboardButton[][];
+}
+
 export interface TelegramUser {
   id: number;
   first_name?: string;
@@ -61,9 +67,17 @@ export interface TelegramMessage {
   text?: string;
 }
 
+export interface TelegramCallbackQuery {
+  id: string;
+  from: TelegramUser;
+  message?: TelegramMessage;
+  data?: string;
+}
+
 export interface TelegramUpdate {
   update_id: number;
   message?: TelegramMessage;
+  callback_query?: TelegramCallbackQuery;
 }
 
 export interface JobCallbackPayload {
@@ -73,4 +87,5 @@ export interface JobCallbackPayload {
   finished_at?: string;
   files?: JobFileMeta[];
   error_message?: string;
+  telegram_notified?: boolean;
 }

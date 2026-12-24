@@ -6,7 +6,8 @@ export async function getUserSession(
 ): Promise<UserSessionRow | null> {
   return db
     .prepare(
-      "SELECT user_id, chat_id, state, pending_drive_url, updated_at FROM user_sessions WHERE user_id = ?",
+      `SELECT user_id, chat_id, state, pending_drive_url, wake_message_id, updated_at
+       FROM user_sessions WHERE user_id = ?`,
     )
     .bind(userId)
     .first<UserSessionRow>();
@@ -19,21 +20,59 @@ export async function upsertUserSession(
     chatId: string;
     state: WizardState;
     pendingDriveUrl: string | null;
+    wakeMessageId?: number | null;
   },
 ): Promise<void> {
   const now = new Date().toISOString();
+  const wakeMessageId = params.wakeMessageId ?? null;
   await db
     .prepare(
-      `INSERT INTO user_sessions (user_id, chat_id, state, pending_drive_url, updated_at)
-       VALUES (?, ?, ?, ?, ?)
+      `INSERT INTO user_sessions (user_id, chat_id, state, pending_drive_url, wake_message_id, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(user_id) DO UPDATE SET
          chat_id = excluded.chat_id,
          state = excluded.state,
          pending_drive_url = excluded.pending_drive_url,
+         wake_message_id = excluded.wake_message_id,
          updated_at = excluded.updated_at`,
     )
-    .bind(params.userId, params.chatId, params.state, params.pendingDriveUrl, now)
+    .bind(params.userId, params.chatId, params.state, params.pendingDriveUrl, wakeMessageId, now)
     .run();
+}
+
+export async function promoteWakingSessionToAskDrive(
+  db: D1Database,
+  userId: string,
+): Promise<boolean> {
+  const now = new Date().toISOString();
+  const res = await db
+    .prepare(
+      `UPDATE user_sessions
+       SET state = 'ASK_DRIVE_URL',
+           pending_drive_url = NULL,
+           updated_at = ?
+       WHERE user_id = ? AND state = 'WAKING_RENDER'`,
+    )
+    .bind(now, userId)
+    .run();
+  return (res.meta?.changes ?? 0) > 0;
+}
+
+export async function listWakingSessions(
+  db: D1Database,
+  maxAgeSeconds = 600,
+): Promise<UserSessionRow[]> {
+  const cutoffIso = new Date(Date.now() - maxAgeSeconds * 1000).toISOString();
+  const res = await db
+    .prepare(
+      `SELECT user_id, chat_id, state, pending_drive_url, wake_message_id, updated_at
+       FROM user_sessions
+       WHERE state = 'WAKING_RENDER' AND updated_at >= ?
+       ORDER BY updated_at ASC`,
+    )
+    .bind(cutoffIso)
+    .all<UserSessionRow>();
+  return res.results ?? [];
 }
 
 export async function clearUserSession(db: D1Database, userId: string): Promise<boolean> {
@@ -87,14 +126,28 @@ export async function getJobById(db: D1Database, jobId: string): Promise<JobRow 
     .first<JobRow>();
 }
 
-export async function markJobRunning(db: D1Database, jobId: string): Promise<void> {
+export async function markJobRunning(db: D1Database, jobId: string): Promise<boolean> {
   const now = new Date().toISOString();
-  await db
+  const res = await db
     .prepare(
       "UPDATE jobs SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'",
     )
     .bind(now, jobId)
     .run();
+  return (res.meta?.changes ?? 0) > 0;
+}
+
+export async function listQueuedJobs(db: D1Database, limit = 5): Promise<string[]> {
+  const res = await db
+    .prepare(
+      `SELECT id FROM jobs
+       WHERE status = 'queued'
+       ORDER BY created_at ASC
+       LIMIT ?`,
+    )
+    .bind(limit)
+    .all<{ id: string }>();
+  return (res.results ?? []).map((row) => row.id);
 }
 
 export async function updateJobResult(

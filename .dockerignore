@@ -1,0 +1,11 @@
+.git
+.gitignore
+worker/
+aset/
+.env
+.env.example
+__pycache__/
+*.py[cod]
+*.log
+README.md
+main.py

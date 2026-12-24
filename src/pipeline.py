@@ -58,19 +58,19 @@ def check_prerequisites() -> tuple[str, list[Path]]:
     return ffmpeg_path, audio_files
 
 
-def prepare_aset_dir() -> None:
-    """Buat folder aset/ jika belum ada, lalu bersihkan seluruh isi sebelumnya."""
-    ASET_DIR.mkdir(parents=True, exist_ok=True)
-    for item in ASET_DIR.iterdir():
+def prepare_aset_dir(target_dir: Path = ASET_DIR) -> None:
+    """Buat folder output jika belum ada, lalu bersihkan seluruh isi sebelumnya."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for item in target_dir.iterdir():
         if item.is_dir():
             shutil.rmtree(item)
         else:
             item.unlink()
 
 
-def save_caption(hashtag: str) -> Path:
-    """Simpan hashtag ke aset/caption.txt (UTF-8)."""
-    caption_path = ASET_DIR / "caption.txt"
+def save_caption(hashtag: str, target_dir: Path = ASET_DIR) -> Path:
+    """Simpan hashtag ke caption.txt (UTF-8)."""
+    caption_path = target_dir / "caption.txt"
     caption_path.write_text(hashtag + "\n", encoding="utf-8")
     return caption_path
 
@@ -79,9 +79,11 @@ def generate_assets(
     drive_url: str,
     hashtag: str,
     on_progress: Callable[[str], None] | None = None,
+    output_dir: Path | None = None,
 ) -> GenerateResult:
     """Jalankan seluruh pipeline generate konten harian."""
     notify = on_progress or (lambda _msg: None)
+    target_dir = output_dir or ASET_DIR
 
     clean_url = validate_drive_url(drive_url)
     clean_hashtag = validate_hashtag(hashtag)
@@ -89,23 +91,23 @@ def generate_assets(
     start_time = time.perf_counter()
     ffmpeg_path, audio_files = check_prerequisites()
 
-    notify("[1/4] Membersihkan folder aset/...")
-    prepare_aset_dir()
+    notify("[1/4] Menyiapkan ruang kerja...")
+    prepare_aset_dir(target_dir)
 
     notify("[2/4] Mendownload foto dari Google Drive & memilih secara acak...")
-    selected_photos = download_and_select_photos(clean_url, ASET_DIR)
+    selected_photos = download_and_select_photos(clean_url, target_dir)
 
     notify(f"[3/4] Merender {len(selected_photos)} video vertikal 9:16 (15 detik)...")
     rendered_videos: list[tuple[Path, str]] = []
     for idx, photo_path in enumerate(selected_photos, start=1):
         audio_path = random.choice(audio_files)
-        video_path = ASET_DIR / f"video_{idx}.mp4"
+        video_path = target_dir / f"video_{idx}.mp4"
         notify(f"      - Merender {video_path.name} (audio: {audio_path.name})...")
         render_ken_burns_video(ffmpeg_path, photo_path, audio_path, video_path)
         rendered_videos.append((video_path, audio_path.name))
 
-    notify("[4/4] Menyimpan hashtag ke aset/caption.txt...")
-    caption_path = save_caption(clean_hashtag)
+    notify("[4/4] Menyimpan hashtag ke caption.txt...")
+    caption_path = save_caption(clean_hashtag, target_dir)
 
     elapsed = time.perf_counter() - start_time
     finished_at = datetime.now().strftime("%d-%m-%Y %H:%M:%S")

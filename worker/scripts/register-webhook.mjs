@@ -47,7 +47,7 @@ if (unauthResp.status !== 401) {
   process.exit(1);
 }
 
-// 3. Register Telegram webhook with secret_token
+// 3. Register Telegram webhook with secret_token + callback_query support
 const webhookUrl = `${WORKER_BASE_URL}/telegram/webhook`;
 const setWhResp = await fetch(`https://api.telegram.org/bot${botToken}/setWebhook`, {
   method: "POST",
@@ -55,7 +55,7 @@ const setWhResp = await fetch(`https://api.telegram.org/bot${botToken}/setWebhoo
   body: JSON.stringify({
     url: webhookUrl,
     secret_token: webhookSecret,
-    allowed_updates: ["message"],
+    allowed_updates: ["message", "callback_query"],
     drop_pending_updates: false,
   }),
 });
@@ -65,18 +65,18 @@ if (!setWhResp.ok || !setWhJson.ok) {
   process.exit(1);
 }
 
-// 4. Register slash command menu
+// 4. Register slash command menu (Opsi A)
 const setCmdResp = await fetch(`https://api.telegram.org/bot${botToken}/setMyCommands`, {
   method: "POST",
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify({
     commands: [
-      { command: "buat", description: "Generate foto, video 9:16 & hashtag" },
+      { command: "start", description: "Tampilkan tombol Start untuk buat konten" },
       { command: "status", description: "Cek status render & riwayat terakhir" },
-      { command: "audio", description: "Lihat daftar musik MP3 di folder audio/" },
+      { command: "audio", description: "Lihat daftar musik MP3 yang tersedia" },
       { command: "id", description: "Cek Telegram User ID Anda" },
-      { command: "batal", description: "Batalkan proses input /buat" },
-      { command: "help", description: "Panduan semua perintah bot" },
+      { command: "batal", description: "Batalkan proses yang sedang berjalan" },
+      { command: "help", description: "Panduan penggunaan bot" },
     ],
   }),
 });

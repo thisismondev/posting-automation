@@ -1,0 +1,300 @@
+"""HTTP server ringan untuk mesin render FFmpeg di Render (Free Web Service)."""
+
+from __future__ import annotations
+
+import hmac
+import json
+import os
+import queue
+import re
+import signal
+import sys
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable
+
+from src.config import configure_console, list_audio_files
+from src.job_runner import fetch_pending_job_ids, notify_renderer_ready, run_job_by_id
+
+JOB_ID_PATTERN = re.compile(r"^[0-9a-fA-F-]{16,64}$")
+MAX_BODY_BYTES = 16 * 1024
+
+
+def _secret_matches(provided: str | None, expected: str) -> bool:
+    if not provided or not expected:
+        return False
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
+class RenderJobManager:
+    """Antrean job single-worker agar maksimal 1 proses FFmpeg aktif di 512 MB RAM."""
+
+    def __init__(self, job_executor: Callable[[str], bool]) -> None:
+        self._executor = job_executor
+        self._queue: queue.Queue[str | None] = queue.Queue()
+        self._lock = threading.Lock()
+        self._tracked_ids: set[str] = set()
+        self._current_job_id: str | None = None
+        self._stop_event = threading.Event()
+        self._worker_thread = threading.Thread(
+            target=self._worker_loop,
+            name="render-worker",
+            daemon=True,
+        )
+        self._worker_thread.start()
+
+    def enqueue(self, job_id: str) -> tuple[bool, int]:
+        """Masukkan job_id ke antrean. Return (newly_added, queue_position)."""
+        with self._lock:
+            if job_id in self._tracked_ids:
+                pos = self._queue.qsize()
+                return False, pos
+            self._tracked_ids.add(job_id)
+            position = self._queue.qsize() + (1 if self._current_job_id is not None else 0)
+            self._queue.put(job_id)
+            return True, position
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "busy": self._current_job_id is not None,
+                "queue_size": self._queue.qsize(),
+            }
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        self._queue.put(None)
+        self._worker_thread.join(timeout=5.0)
+
+    def _worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            job_id = self._queue.get()
+            if job_id is None:
+                self._queue.task_done()
+                break
+
+            with self._lock:
+                self._current_job_id = job_id
+
+            try:
+                self._executor(job_id)
+            except Exception as exc:
+                print(
+                    f"[render_server] Unhandled error on job {job_id}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            finally:
+                with self._lock:
+                    self._current_job_id = None
+                    self._tracked_ids.discard(job_id)
+                self._queue.task_done()
+
+
+def build_handler_class(
+    manager: RenderJobManager,
+    callback_secret: str,
+) -> type[BaseHTTPRequestHandler]:
+    class RenderRequestHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            print(f"[render_server] {self.command} {self.path} -> {format % args}", flush=True)
+
+        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _is_authorized(self) -> bool:
+            provided = self.headers.get("X-Callback-Secret")
+            return _secret_matches(provided, callback_secret)
+
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path == "/health":
+                st = manager.status()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "service": "posting-misi-renderer",
+                        "busy": st["busy"],
+                        "queue_size": st["queue_size"],
+                    },
+                )
+                return
+
+            if path == "/audio":
+                if not self._is_authorized():
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized"})
+                    return
+                files = [
+                    {"name": audio_path.name, "size": audio_path.stat().st_size}
+                    for audio_path in list_audio_files()
+                ]
+                self._send_json(HTTPStatus.OK, {"ok": True, "files": files})
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
+
+        def do_POST(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path != "/render":
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
+                return
+
+            if not self._is_authorized():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized"})
+                return
+
+            try:
+                content_length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid Content-Length"})
+                return
+
+            if content_length <= 0 or content_length > MAX_BODY_BYTES:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid body size"})
+                return
+
+            raw_body = self.rfile.read(content_length)
+            try:
+                data = json.loads(raw_body.decode("utf-8"))
+            except Exception:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON payload"})
+                return
+
+            job_id = data.get("job_id") if isinstance(data, dict) else None
+            if not isinstance(job_id, str) or not JOB_ID_PATTERN.match(job_id.strip()):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid job_id"})
+                return
+
+            clean_job_id = job_id.strip()
+            added, queue_position = manager.enqueue(clean_job_id)
+            self._send_json(
+                HTTPStatus.ACCEPTED,
+                {
+                    "ok": True,
+                    "job_id": clean_job_id,
+                    "queued": added,
+                    "queue_position": queue_position,
+                },
+            )
+
+    return RenderRequestHandler
+
+
+def create_server(
+    host: str,
+    port: int,
+    callback_secret: str,
+    job_executor: Callable[[str], bool],
+) -> tuple[ThreadingHTTPServer, RenderJobManager]:
+    manager = RenderJobManager(job_executor)
+    handler_cls = build_handler_class(manager, callback_secret)
+    server = ThreadingHTTPServer((host, port), handler_cls)
+    return server, manager
+
+
+def _startup_sync(
+    manager: RenderJobManager,
+    worker_base_url: str,
+    callback_secret: str,
+) -> None:
+    """Beritahu Worker bahwa Render sudah bangun & tarik job queued yang mungkin tercecer."""
+    for attempt in range(1, 4):
+        try:
+            promoted = notify_renderer_ready(worker_base_url, callback_secret)
+            print(
+                f"[render_server] Startup ready callback terkirim (sesi dipromosikan: {promoted}).",
+                flush=True,
+            )
+            break
+        except Exception as exc:
+            print(
+                f"[render_server] Percobaan {attempt}/3 gagal kirim renderer-ready: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(2.0 * attempt)
+
+    try:
+        pending_ids = fetch_pending_job_ids(worker_base_url, callback_secret)
+        if pending_ids:
+            print(
+                f"[render_server] Startup sweep menemukan {len(pending_ids)} job queued.",
+                flush=True,
+            )
+            for job_id in pending_ids:
+                manager.enqueue(job_id)
+    except Exception as exc:
+        print(
+            f"[render_server] Peringatan: startup sweep gagal membaca job queued: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def _require_env(name: str) -> str:
+    value = os.getenv(name, "").strip()
+    if not value:
+        raise RuntimeError(f"Environment variable wajib '{name}' belum diatur.")
+    return value
+
+
+def main() -> int:
+    configure_console()
+
+    bot_token = _require_env("TELEGRAM_BOT_TOKEN")
+    worker_base_url = _require_env("WORKER_BASE_URL")
+    callback_secret = _require_env("WORKER_CALLBACK_SECRET")
+
+    port_raw = os.getenv("PORT", "10000").strip()
+    port = int(port_raw) if port_raw.isdigit() else 10000
+    host = "0.0.0.0"
+
+    def executor(job_id: str) -> bool:
+        return run_job_by_id(
+            job_id=job_id,
+            bot_token=bot_token,
+            worker_base_url=worker_base_url,
+            callback_secret=callback_secret,
+        )
+
+    server, manager = create_server(host, port, callback_secret, executor)
+
+    def _handle_signal(_signum: int, _frame: Any) -> None:
+        print("[render_server] Menerima sinyal berhenti, menutup server...", flush=True)
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _handle_signal)
+        except Exception:
+            pass
+
+    threading.Thread(
+        target=_startup_sync,
+        args=(manager, worker_base_url, callback_secret),
+        name="render-startup-sync",
+        daemon=True,
+    ).start()
+
+    print(f"[render_server] Mendengarkan di http://{host}:{port}", flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        manager.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

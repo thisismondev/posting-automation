@@ -1,6 +1,18 @@
 import { timingSafeSecretEqual } from "./auth.ts";
-import { getJobById, markJobRunning, updateJobResult } from "./db.ts";
-import { handleTelegramUpdate } from "./handler.ts";
+import {
+  getJobById,
+  listQueuedJobs,
+  listWakingSessions,
+  markJobRunning,
+  updateJobResult,
+} from "./db.ts";
+import { handleTelegramUpdate, notifySessionRenderReady } from "./handler.ts";
+import { escapeHtml } from "./parser.ts";
+import {
+  START_AGAIN_BUTTON_MARKUP,
+  safeEditTelegramMessage,
+  sendTelegramMessage,
+} from "./telegram.ts";
 import type { JobCallbackPayload, TelegramUpdate, WorkerEnv } from "./types.ts";
 
 const JOB_ID_PATH_PATTERN = /^\/internal\/jobs\/([0-9a-fA-F-]{16,64})$/;
@@ -49,6 +61,45 @@ export default {
         return Response.json({ ok: true });
       }
 
+      if (request.method === "POST" && pathname === "/internal/renderer-ready") {
+        const providedSecret = request.headers.get("X-Callback-Secret");
+        const valid = await timingSafeSecretEqual(providedSecret, env.WORKER_CALLBACK_SECRET);
+        if (!valid) {
+          console.error(JSON.stringify({ message: "unauthorized renderer-ready callback" }));
+          return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
+        }
+
+        const wakingSessions = await listWakingSessions(env.DB, 600);
+        let promotedCount = 0;
+        for (const session of wakingSessions) {
+          const promoted = await notifySessionRenderReady(env, session);
+          if (promoted) {
+            promotedCount += 1;
+          }
+        }
+
+        console.log(
+          JSON.stringify({
+            message: "renderer ready callback processed",
+            waking_found: wakingSessions.length,
+            promoted: promotedCount,
+          }),
+        );
+        return Response.json({ ok: true, promoted: promotedCount });
+      }
+
+      if (request.method === "GET" && pathname === "/internal/jobs/pending") {
+        const providedSecret = request.headers.get("X-Callback-Secret");
+        const valid = await timingSafeSecretEqual(providedSecret, env.WORKER_CALLBACK_SECRET);
+        if (!valid) {
+          console.error(JSON.stringify({ message: "unauthorized pending jobs fetch" }));
+          return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
+        }
+
+        const jobIds = await listQueuedJobs(env.DB, 5);
+        return Response.json({ ok: true, job_ids: jobIds });
+      }
+
       const jobMatch = JOB_ID_PATH_PATTERN.exec(pathname);
       if (request.method === "GET" && jobMatch) {
         const providedSecret = request.headers.get("X-Callback-Secret");
@@ -64,7 +115,11 @@ export default {
           return Response.json({ ok: false, error: "Job not found" }, { status: 404 });
         }
 
-        await markJobRunning(env.DB, jobId);
+        const claimed = await markJobRunning(env.DB, jobId);
+        if (!claimed) {
+          return Response.json({ ok: false, error: "Job already claimed" }, { status: 409 });
+        }
+
         console.log(JSON.stringify({ message: "job claimed by runner", job_id: jobId }));
 
         return Response.json({
@@ -113,6 +168,33 @@ export default {
 
         if (!updated) {
           return Response.json({ ok: false, error: "Job not found" }, { status: 404 });
+        }
+
+        // Pengaman terakhir: jika Render gagal mengabari Telegram saat error, Worker yang kirim
+        if (payload.status === "failed" && payload.telegram_notified !== true) {
+          const job = await getJobById(env.DB, payload.job_id);
+          if (job) {
+            const errText =
+              `❌ <b>Gagal memproses konten:</b>\n` +
+              `<code>${escapeHtml((payload.error_message ?? "Terjadi kesalahan di mesin render.").slice(0, 1000))}</code>`;
+            const edited = await safeEditTelegramMessage(
+              env.TELEGRAM_BOT_TOKEN,
+              job.chat_id,
+              job.status_message_id,
+              errText,
+              "HTML",
+              START_AGAIN_BUTTON_MARKUP,
+            );
+            if (!edited) {
+              await sendTelegramMessage(
+                env.TELEGRAM_BOT_TOKEN,
+                job.chat_id,
+                errText,
+                "HTML",
+                START_AGAIN_BUTTON_MARKUP,
+              );
+            }
+          }
         }
 
         console.log(

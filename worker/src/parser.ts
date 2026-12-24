@@ -1,12 +1,7 @@
 const DRIVE_URL_PATTERN = /https?:\/\/[^\s<>"']*drive\.google\.com[^\s<>"']*/i;
-const BUAT_PREFIX_PATTERN = /^\/(?:buat|generate)(?:@\w+)?\b\s*/i;
 
 export function hasDriveUrl(text: string): boolean {
   return DRIVE_URL_PATTERN.test(text);
-}
-
-export function stripBuatPrefix(text: string): string {
-  return text.trim().replace(BUAT_PREFIX_PATTERN, "").trim();
 }
 
 export function validateDriveUrl(driveUrl: string): string {
