@@ -6,7 +6,6 @@ import asyncio
 import html
 import logging
 import re
-from datetime import datetime
 from pathlib import Path
 
 from telegram import BotCommand, Message, Update
@@ -28,6 +27,7 @@ from src.config import (
     VIDEO_WIDTH,
     configure_console,
     format_duration,
+    format_epoch_timestamp,
     format_size,
     list_audio_files,
     load_bot_config,
@@ -282,7 +282,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     )
     if aset_files:
         latest_mtime = max(p.stat().st_mtime for p in aset_files)
-        updated_str = datetime.fromtimestamp(latest_mtime).strftime("%d-%m-%Y %H:%M:%S")
+        updated_str = format_epoch_timestamp(latest_mtime)
         file_lines = "\n".join(f"• {p.name} ({format_size(p)})" for p in aset_files)
         aset_section = (
             f"<b>Isi folder aset/ terakhir</b> ({updated_str}):\n"

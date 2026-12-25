@@ -1,5 +1,6 @@
 import { timingSafeSecretEqual } from "./auth.ts";
 import {
+  expireStaleJobs,
   getJobById,
   listQueuedJobs,
   listWakingSessions,
@@ -96,6 +97,7 @@ export default {
           return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
         }
 
+        await expireStaleJobs(env.DB, 15);
         const jobIds = await listQueuedJobs(env.DB, 5);
         return Response.json({ ok: true, job_ids: jobIds });
       }

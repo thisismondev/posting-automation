@@ -143,6 +143,9 @@ def render_ken_burns_video(
 
         filter_complex = f"{video_filter};{audio_filter}"
 
+        maxrate = "2500k" if VIDEO_WIDTH <= 720 else "4500k"
+        bufsize = "5000k" if VIDEO_WIDTH <= 720 else "9000k"
+
         cmd = [
             ffmpeg_path,
             "-y",
@@ -168,15 +171,15 @@ def render_ken_burns_video(
             "-crf",
             "23",
             "-maxrate",
-            "4500k",
+            maxrate,
             "-bufsize",
-            "9000k",
+            bufsize,
             "-pix_fmt",
             "yuv420p",
             "-c:a",
             "aac",
             "-b:a",
-            "192k",
+            "128k",
             "-t",
             str(VIDEO_DURATION),
             "-movflags",

@@ -32,18 +32,19 @@ def run_check() -> int:
     report("Python", True, f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")
 
     # 2. Library Python
-    for mod_name, label in (
-        ("gdown", "gdown"),
-        ("PIL", "Pillow"),
-        ("telegram", "python-telegram-bot"),
-        ("dotenv", "python-dotenv"),
+    for mod_name, label, req_file in (
+        ("gdown", "gdown", "requirements.txt"),
+        ("PIL", "Pillow", "requirements.txt"),
+        ("httpx", "httpx", "requirements.txt"),
+        ("dotenv", "python-dotenv", "requirements.txt"),
+        ("telegram", "python-telegram-bot", "requirements-local.txt"),
     ):
         try:
             mod = __import__(mod_name)
             version = getattr(mod, "__version__", "terpasang")
             report(label, True, str(version))
         except ImportError:
-            report(label, False, "belum terpasang (jalankan: pip install -r requirements.txt)")
+            report(label, False, f"belum terpasang (jalankan: pip install -r {req_file})")
 
     # 3. FFmpeg
     from src.video import find_ffmpeg

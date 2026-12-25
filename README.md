@@ -1,24 +1,38 @@
 # Posting Misi — Generator Konten Harian
 
-Otomasi pembuatan aset konten harian dari folder Google Drive menjadi:
-- Maksimal **2 foto acak** (siap posting Facebook / Threads)
-- **Video vertikal 9:16 (`1080×1920`, 15 detik)** dengan efek *slow zoom-in* (Ken Burns), *blurred background* tanpa distorsi (pre-composite via Pillow), dan musik `.mp3` acak + *fade out* 1 detik
-- Teks hashtag *tap-to-copy* di Telegram (serta `aset/caption.txt` di mode lokal)
+Otomasi pembuatan aset konten harian dari folder **Google Drive** menjadi paket siap posting:
+- Maksimal **2 foto acak** (`.jpg` / `.jpeg` / `.png`) siap unggah ke Facebook / Threads.
+- **Video vertikal 9:16 (`1080×1920`, 15 detik, 30 fps)** dengan efek *slow zoom-in* (Ken Burns), *blurred background* tanpa distorsi (pre-composite via Pillow), dan musik `.mp3` acak + *fade out* 1 detik.
+- **Hashtag *tap-to-copy*** terpisah di Telegram (serta `aset/caption.txt` pada mode lokal), dengan timestamp selesai berzona waktu **WITA (`UTC+8`)**.
 
-Dapat dijalankan 24/7 secara cloud (**Cloudflare Worker + D1 + Render Free Docker**) maupun lokal lewat **Telegram Bot** / **PowerShell CLI**.
+Project ini dirancang **gratis (Free Tier)** dan berjalan 24/7 dengan arsitektur hybrid **Cloudflare Worker + D1 + Render Docker**, sekaligus tetap mendukung eksekusi lokal via **CLI** atau **Telegram Bot**.
 
 ---
 
-## Arsitektur Cloud (Cloudflare Worker + D1 + Render)
+## Ringkasan Arsitektur
 
-1. **Cloudflare Worker + D1** (`worker/`):
-   - Aktif 24/7 menerima webhook Telegram (`message` & `callback_query`).
-   - Menyimpan sesi alur tombol Start (`user_sessions`) dan riwayat job (`jobs`) di **Cloudflare D1**.
-   - **Flow tombol Start (wake-first)**: layar awal hanya menampilkan tombol **`🚀 Start`** (input teks/link bebas saat idle tidak diproses). Ketika tombol ditekan, Worker membangunkan Render dari mode idle terlebih dahulu; setelah Render siap, barulah bot meminta **link folder Google Drive** lalu **hashtag**.
-2. **Render Free Web Service (Docker)** (`Dockerfile`, `render.yaml`, `src/render_server.py`):
-   - Khusus mesin kerja berat (download Google Drive + Pillow + FFmpeg 9:16 + upload hasil ke Telegram).
-   - Dioptimalkan untuk **512 MB RAM** (`VIDEO_WIDTH=1080`, `VIDEO_HEIGHT=1920`, `FFMPEG_PRESET=superfast`, `FFMPEG_THREADS=1`, `ZOOM_SUPERSAMPLE=1.0`, antrean 1 job sekaligus).
-   - Saat selesai *cold start*, Render otomatis mengirim callback `POST /internal/renderer-ready` ke Cloudflare Worker sehingga user langsung menerima prompt Langkah 1/2 tanpa macet.
+```text
+User Telegram
+   │  (Webhook 24/7: tombol 🚀 Start, menu /, input Drive & Hashtag)
+   ▼
+Cloudflare Worker + D1  (worker/)
+   │  1. Cek / bangunkan Render (/health)
+   │  2. Simpan sesi & antrean job di D1
+   │  3. Kirim trigger job (/render)
+   ▼
+Render Free Web Service — Docker  (Dockerfile, src/render_server.py, src/job_runner.py)
+   │  1. Kirim callback /internal/renderer-ready saat selesai cold start
+   │  2. Klaim job (/internal/jobs/:id) & download maks. 2 foto acak (gdown)
+   │  3. Kirim foto → render & kirim video 9:16 satu per satu (Pillow + FFmpeg) → hapus file temp
+   │  4. Kirim hashtag + ringkasan (WITA), lalu lapor status (/internal/job-callback)
+   ▼
+User Telegram menerima foto, video, dan hashtag langsung di chat
+```
+
+**Kenapa arsitektur ini cocok untuk kebutuhan Anda:**
+- **Cloudflare Worker + D1** selalu aktif 24/7 tanpa *cold start*, sehingga tombol Telegram dan perintah `/` selalu merespons instan meski mesin render sedang tidur.
+- **Render Free Docker** menyediakan lingkungan Linux penuh untuk **FFmpeg**, **Pillow**, dan **gdown** yang tidak bisa dijalankan di Worker, serta dioptimalkan khusus batas **512 MB RAM** (antrean 1 job sekaligus, pre-composite blur 1x, pengiriman bertahap + pembersihan file sementara tiap video).
+- **Mode Lokal (`main.py`)** tetap tersedia untuk testing cepat FFmpeg/Drive di PC tanpa harus deploy ulang ke cloud.
 
 ---
 
@@ -26,103 +40,136 @@ Dapat dijalankan 24/7 secara cloud (**Cloudflare Worker + D1 + Render Free Docke
 
 ```text
 Posting Misi/
-├── Dockerfile                 # Image Docker Python 3.11 + FFmpeg untuk Render
-├── render.yaml                # Blueprint Render Free Web Service
-├── main.py                    # Entry point lokal (bot | cli | check)
-├── requirements.txt           # Dependensi Python
-├── audio/                     # Koleksi musik .mp3 untuk background video
-├── aset/                      # Hasil generate mode lokal (diabaikan git)
+├── Dockerfile                   # [Prod] Image Python 3.11-slim + FFmpeg + tzdata (WITA)
+├── render.yaml                  # [Prod] Blueprint Render Free Web Service & env default
+├── requirements.txt             # [Prod & Dev] Dependensi inti Python (gdown, Pillow, httpx, dotenv)
+├── requirements-local.txt       # [Dev/Lokal] Tambahan python-telegram-bot untuk mode bot polling lokal
+├── .dockerignore                # [Prod] Kecualikan file lokal/worker dari Docker build context
+├── .env.example                 # [Dev] Template environment variable lokal
+├── main.py                      # [Dev/Lokal] Entry point CLI lokal (bot | cli | check)
+├── audio/                       # [Prod & Dev] Koleksi musik latar .mp3 acak
+├── aset/                        # [Dev/Lokal] Output mode lokal (diabaikan git)
 ├── src/
-│   ├── config.py              # Path, konstanta video/FFmpeg (bisa dioverride via env)
-│   ├── drive.py               # Validasi & download maks. 2 foto acak Google Drive
-│   ├── video.py               # Pre-composite Pillow & render FFmpeg 9:16 hemat RAM
-│   ├── pipeline.py            # Orkestrasi pipeline & runner CLI
-│   ├── job_runner.py          # Eksekusi job cloud, upload Telegram & callback status
-│   ├── render_server.py       # HTTP server Render (/health, /audio, /render) + antrean
-│   ├── telegram_bot.py        # Telegram Bot lokal (polling)
-│   └── publishers/            # Ruang siap ekspansi auto-post medsos
+│   ├── config.py                # [Prod & Dev] Path, env video/FFmpeg, formatter durasi & WITA
+│   ├── drive.py                 # [Prod & Dev] Validasi & download maks. 2 foto acak Google Drive
+│   ├── video.py                 # [Prod & Dev] Pre-composite Pillow & render FFmpeg 9:16 hemat RAM
+│   ├── render_server.py         # [Prod] HTTP server Render (/health, /audio, /render) + antrean
+│   ├── job_runner.py            # [Prod] Eksekusi job cloud, upload bertahap ke Telegram & callback
+│   ├── pipeline.py              # [Prod: check_prerequisites | Dev: generate_assets & CLI]
+│   ├── telegram_bot.py          # [Dev/Lokal] Telegram Bot lokal mode polling
+│   └── publishers/              # [Placeholder] Ruang ekspansi auto-post medsos (belum aktif)
 └── worker/
-    ├── cloudflare.config.ts   # Konfigurasi Cloudflare Worker + D1 + secrets
+    ├── cloudflare.config.ts     # [Prod] Konfigurasi Cloudflare Worker, D1 binding, & secrets
+    ├── package.json             # [Prod & Dev] Script build, typecheck, test (Vitest), dev, deploy
     ├── migrations/
-    │   ├── 0001_init.sql      # Skema awal user_sessions & jobs
-    │   └── 0002_wake_flow.sql # Tambah kolom wake_message_id untuk flow wake-first
+    │   ├── 0001_init.sql        # [Prod] Skema tabel user_sessions & jobs (D1)
+    │   └── 0002_wake_flow.sql   # [Prod] Kolom wake_message_id untuk flow wake-first
     ├── scripts/
-    │   └── register-webhook.mjs # Registrasi webhook Telegram (message + callback_query)
+    │   └── register-webhook.mjs # [Ops] Cek /health, set Telegram Webhook & menu perintah /
     ├── src/
-    │   ├── index.ts           # Router HTTP Worker (/health, /telegram/webhook, /internal/*)
-    │   ├── handler.ts         # Handler tombol Start, wake Render, wizard 2 langkah & menu /
-    │   ├── renderer.ts        # Klien HTTP Worker -> Render (/health, /render, /audio)
-    │   ├── db.ts              # Query D1 & klaim atomik sesi/job
-    │   ├── telegram.ts        # Klien Bot API + inline keyboard markup
-    │   ├── auth.ts            # Constant-time secret check & whitelist user
-    │   ├── parser.ts          # Validasi URL Google Drive, hashtag & formatting
-    │   └── types.ts           # Definisi tipe WorkerEnv, D1, dan Telegram
+    │   ├── index.ts             # [Prod] Router HTTP Worker (/health, /telegram/webhook, /internal/*)
+    │   ├── handler.ts           # [Prod] Flow tombol Start, wake Render, wizard 2 langkah, /status WITA
+    │   ├── renderer.ts          # [Prod] HTTP client Worker -> Render (/health, /render, /audio)
+    │   ├── db.ts                # [Prod] Query D1, klaim atomik, auto-expire job > 15 menit
+    │   ├── telegram.ts          # [Prod] Klien Telegram Bot API & inline keyboard markup
+    │   ├── auth.ts              # [Prod] Constant-time secret check (SHA-256) & whitelist user
+    │   ├── parser.ts            # [Prod] Validasi URL Drive, hashtag, escapeHtml & formatting
+    │   └── types.ts             # [Prod] Definisi tipe TypeScript Worker, D1 & Telegram
     └── test/
-        └── worker.test.ts     # Unit test Vitest
+        └── worker.test.ts       # [Dev] Unit & integration test Worker (Vitest)
 ```
 
 ---
 
-## Deploy Cloud (Render + Cloudflare Worker)
+## Alur & Menu Bot Telegram (Cloud)
 
-### 1. Deploy Mesin Render di Render.com
-1. Push repository ke GitHub.
-2. Di dashboard Render → **New + → Web Service** (atau **Blueprint** memakai `render.yaml`) → sambungkan repo Anda → pilih **Runtime: Docker**, plan **Free**.
-3. Isi Environment Variables di Render:
-   | Variable | Contoh / Keterangan |
-   | :--- | :--- |
-   | `TELEGRAM_BOT_TOKEN` | Token bot dari `@BotFather` |
-   | `WORKER_BASE_URL` | URL Cloudflare Worker (contoh: `https://posting-misi-bot.<subdomain>.workers.dev`) |
-   | `WORKER_CALLBACK_SECRET` | Secret acak yang sama persis dengan secret di Cloudflare Worker |
-   | `VIDEO_WIDTH` / `VIDEO_HEIGHT` | Opsional (default `1080` / `1920`, bisa diturunkan ke `720` / `1280` bila ingin render lebih cepat) |
-   | `FFMPEG_PRESET` / `FFMPEG_THREADS` / `ZOOM_SUPERSAMPLE` | Default Docker: `superfast` / `1` / `1.0` |
-4. Pastikan `GET https://<url-render-anda>/health` mengembalikan `{"ok": true, ...}`.
+1. Tekan tombol **`🚀 Start`** untuk membangunkan mesin render dari mode idle.
+2. Saat muncul **`✅ Mesin render sudah bangun & siap!`**, kirim **link folder Google Drive** (pastikan akses *Anyone with the link*).
+3. Kirim **hashtag** → bot mengirim foto satu per satu, lalu merender & mengirim video 9:16 secara bertahap, diikuti pesan hashtag *tap-to-copy* dan ringkasan waktu selesai (**WITA**).
 
-### 2. Migrasi D1, Deploy Cloudflare Worker & Registrasi Webhook
-```powershell
-# 1. Jalankan migrasi D1 terbaru ke database remote
-npx --prefix worker cf d1 migrations apply posting-misi-db --remote
-
-# 2. Set secret RENDER_SERVICE_URL (URL service Render Anda) di Cloudflare Worker
-#    lalu deploy ulang Worker:
-npm --prefix worker run deploy
-
-# 3. Registrasi ulang Telegram Webhook (wajib agar callback_query tombol Start aktif)
-node worker/scripts/register-webhook.mjs
-```
+| Perintah | Fungsi |
+| :--- | :--- |
+| `/start` | Tampilkan layar awal & tombol **`🚀 Start`** |
+| `/status` | Cek status mesin render, job terakhir (timestamp **WITA**), serta tombol **`🧹 Reset Job Macet`** jika ada job tersangkut |
+| `/audio` | Lihat daftar file `.mp3` yang tersedia di mesin render |
+| `/id` | Cek Telegram User ID Anda (untuk diisi ke `ALLOWED_USER_IDS`) |
+| `/batal` | Batalkan sesi wizard yang sedang berjalan |
+| `/help` | Tampilkan panduan singkat |
 
 ---
 
-## Alur & Menu Bot Telegram
+## Environment Variables & Secrets
 
-- **Layar Awal**: tekan tombol **`🚀 Start`** untuk membangunkan mesin render dari mode idle. Setelah muncul notifikasi **`✅ Mesin render sudah bangun & siap!`**, kirim **link folder Google Drive**, lalu kirim **hashtag**.
-- **Menu `/` (pojok kiri bawah)**:
-  | Perintah | Fungsi |
-  | :--- | :--- |
-  | `/start` | Tampilkan tombol **`🚀 Start`** |
-  | `/status` | Cek status render & riwayat job terakhir |
-  | `/audio` | Lihat daftar file `.mp3` yang tersedia di mesin render |
-  | `/id` | Cek Telegram User ID Anda (untuk `ALLOWED_USER_IDS`) |
-  | `/batal` | Batalkan sesi yang sedang berjalan |
-  | `/help` | Tampilkan panduan singkat |
+### Render Web Service (`render.yaml` & Dashboard Render)
+| Variable | Default / Keterangan |
+| :--- | :--- |
+| `TELEGRAM_BOT_TOKEN` | **(Wajib, Secret)** Token bot production dari `@BotFather` |
+| `WORKER_BASE_URL` | **(Wajib)** URL Cloudflare Worker production |
+| `WORKER_CALLBACK_SECRET` | **(Wajib, Secret)** Secret acak yang sama dengan secret di Cloudflare Worker |
+| `TZ` | `Asia/Makassar` (zona waktu container) |
+| `APP_TZ_OFFSET_HOURS` | `8` (offset jam dari UTC) |
+| `APP_TZ_LABEL` | `WITA` (label zona waktu pada output Telegram) |
+| `VIDEO_WIDTH` / `VIDEO_HEIGHT` | `1080` / `1920` (opsional diturunkan ke `720` / `1280` untuk render lebih cepat) |
+| `FFMPEG_PRESET` / `FFMPEG_THREADS` / `ZOOM_SUPERSAMPLE` | `superfast` / `1` / `1.0` |
+
+### Cloudflare Worker (`worker/cloudflare.config.ts`)
+Secrets yang wajib diset di Cloudflare Worker:
+- `RENDER_SERVICE_URL` — URL service Render (contoh: `https://<service>.onrender.com`)
+- `TELEGRAM_BOT_TOKEN` — Token bot Telegram production
+- `TELEGRAM_WEBHOOK_SECRET` — Secret token verifikasi header webhook Telegram
+- `WORKER_CALLBACK_SECRET` — Secret komunikasi internal Worker ↔ Render
+- `ALLOWED_USER_IDS` — *(Opsional, disarankan)* Daftar Telegram User ID dipisah koma
 
 ---
 
-## Mode Lokal (Windows PowerShell)
+## Panduan Development vs Production
+
+### Apakah perlu Bot Telegram terpisah untuk Dev dan Prod?
+- **Ya, sangat disarankan punya 2 bot (`Prod` dan `Dev`)** jika Anda ingin menguji chat Telegram secara langsung saat development.
+- **Alasannya:** Telegram Bot API hanya mengizinkan **1 penerima update aktif per token**. Jika token bot production dipakai untuk `python main.py bot` (polling) atau webhook dev, webhook production akan bentrok/terputus.
+- Jika saat dev Anda **hanya** menjalankan `python main.py cli` dan `npm test`, 1 bot saja sudah cukup.
+
+### Alur Development (Lokal — Windows PowerShell)
 
 ```powershell
 # 1. Install dependensi Python & pastikan FFmpeg terpasang
-pip install -r requirements.txt
+#    (pakai requirements-local.txt jika ingin menjalankan mode bot lokal)
+pip install -r requirements-local.txt
 winget install Gyan.FFmpeg
 
-# 2. Salin .env.example menjadi .env lalu isi TELEGRAM_BOT_TOKEN
+# 2. Siapkan .env lokal (gunakan token BOT DEV, bukan token production)
 Copy-Item .env.example .env
-
-# 3. Cek kesiapan environment lokal
 python main.py check
 
-# 4. Jalankan via CLI atau Telegram Bot lokal
-python main.py cli
-python main.py cli --url "<link>" --hashtag "#Tag1 #Tag2"
+# 3. Tes pipeline render tanpa menyentuh Telegram (paling aman & cepat)
+python main.py cli --url "<link-folder-drive>" --hashtag "#Tag1 #Tag2"
+
+# 4. Tes bot Telegram lokal (pastikan .env memakai token BOT DEV)
 python main.py bot
+
+# 5. Verifikasi & test Cloudflare Worker
+Set-Location worker
+npm run typecheck
+npm test
+npm run build
 ```
+
+### Alur Deploy ke Production
+
+1. **Deploy Render (Python Renderer):**
+   - Commit dan `git push` ke branch utama. Render (`autoDeploy: true`) akan otomatis membangun ulang image Docker dan memicu `/internal/renderer-ready` saat selesai *boot*.
+   - Pastikan `GET https://<url-render-anda>/health` mengembalikan `{"ok": true, ...}`.
+
+2. **Deploy Cloudflare Worker & D1:**
+   ```powershell
+   Set-Location worker
+
+   # Terapkan migrasi D1 jika ada file SQL baru
+   npx cf d1 migrations apply posting-misi-db --remote
+
+   # Deploy Worker ke Cloudflare
+   npm run deploy
+
+   # Jalankan dari folder worker/ agar .dev.vars terbaca (atau set env WORKER_BASE_URL, TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET)
+   node scripts/register-webhook.mjs
+   ```

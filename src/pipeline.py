@@ -6,7 +6,6 @@ import random
 import shutil
 import time
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
@@ -16,6 +15,7 @@ from src.config import (
     configure_console,
     format_duration,
     format_size,
+    format_timestamp,
     list_audio_files,
 )
 from src.drive import (
@@ -110,7 +110,7 @@ def generate_assets(
     caption_path = save_caption(clean_hashtag, target_dir)
 
     elapsed = time.perf_counter() - start_time
-    finished_at = datetime.now().strftime("%d-%m-%Y %H:%M:%S")
+    finished_at = format_timestamp()
 
     return GenerateResult(
         photos=selected_photos,

@@ -1,8 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { isUserAuthorized, timingSafeSecretEqual } from "../src/auth.ts";
+import { formatWitaTimestamp } from "../src/handler.ts";
 import worker from "../src/index.ts";
 import { extractDriveUrlAndOptionalHashtag, validateDriveUrl } from "../src/parser.ts";
-import { CALLBACK_CANCEL_FLOW, CALLBACK_CHECK_WAKE, CALLBACK_START_FLOW } from "../src/telegram.ts";
+import {
+  CALLBACK_CANCEL_FLOW,
+  CALLBACK_CHECK_WAKE,
+  CALLBACK_RESET_ACTIVE_JOBS,
+  CALLBACK_START_FLOW,
+} from "../src/telegram.ts";
 import type { JobRow, UserSessionRow, WorkerEnv } from "../src/types.ts";
 
 class InMemoryD1Mock {
@@ -11,144 +17,173 @@ class InMemoryD1Mock {
 
   prepare(sql: string) {
     const self = this;
+    const makeExecutor = (args: unknown[]) => ({
+      async first<T>(): Promise<T | null> {
+        if (sql.includes("FROM user_sessions WHERE user_id = ?")) {
+          return (self.sessions.get(String(args[0])) ?? null) as T | null;
+        }
+        if (sql.includes("FROM jobs WHERE id = ?")) {
+          return (self.jobs.get(String(args[0])) ?? null) as T | null;
+        }
+        if (sql.includes("COUNT(*) AS cnt FROM jobs")) {
+          let cnt = 0;
+          for (const j of self.jobs.values()) {
+            if (j.status === "queued" || j.status === "running") cnt += 1;
+          }
+          return { cnt } as T;
+        }
+        if (sql.includes("FROM jobs ORDER BY created_at DESC LIMIT 1")) {
+          const all = [...self.jobs.values()].sort((a, b) =>
+            b.created_at.localeCompare(a.created_at),
+          );
+          return (all[0] ?? null) as T | null;
+        }
+        return null;
+      },
+      async all<T>(): Promise<{ results: T[] }> {
+        if (sql.includes("FROM user_sessions") && sql.includes("state = 'WAKING_RENDER'")) {
+          const cutoff = String(args[0]);
+          const rows = [...self.sessions.values()]
+            .filter((s) => s.state === "WAKING_RENDER" && s.updated_at >= cutoff)
+            .sort((a, b) => a.updated_at.localeCompare(b.updated_at));
+          return { results: rows as unknown as T[] };
+        }
+        if (sql.includes("FROM jobs") && sql.includes("status = 'queued'")) {
+          const limit = Number(args[0] ?? 5);
+          const rows = [...self.jobs.values()]
+            .filter((j) => j.status === "queued")
+            .sort((a, b) => a.created_at.localeCompare(b.created_at))
+            .slice(0, limit)
+            .map((j) => ({ id: j.id }));
+          return { results: rows as unknown as T[] };
+        }
+        return { results: [] };
+      },
+      async run() {
+        if (sql.includes("INSERT INTO user_sessions")) {
+          const [user_id, chat_id, state, pending_drive_url, wake_message_id, updated_at] =
+            args as [
+              string,
+              string,
+              UserSessionRow["state"],
+              string | null,
+              number | null,
+              string,
+            ];
+          self.sessions.set(user_id, {
+            user_id,
+            chat_id,
+            state,
+            pending_drive_url,
+            wake_message_id,
+            updated_at,
+          });
+          return { meta: { changes: 1 } };
+        }
+        if (sql.includes("UPDATE user_sessions") && sql.includes("SET state = 'ASK_DRIVE_URL'")) {
+          const [updated_at, user_id] = args as [string, string];
+          const existing = self.sessions.get(user_id);
+          if (existing && existing.state === "WAKING_RENDER") {
+            existing.state = "ASK_DRIVE_URL";
+            existing.pending_drive_url = null;
+            existing.updated_at = updated_at;
+            return { meta: { changes: 1 } };
+          }
+          return { meta: { changes: 0 } };
+        }
+        if (sql.includes("DELETE FROM user_sessions")) {
+          const deleted = self.sessions.delete(String(args[0]));
+          return { meta: { changes: deleted ? 1 : 0 } };
+        }
+        if (sql.includes("INSERT INTO jobs")) {
+          const [
+            id,
+            user_id,
+            chat_id,
+            status_message_id,
+            drive_url,
+            hashtag,
+            created_at,
+            updated_at,
+          ] = args as [string, string, string, number | null, string, string, string, string];
+          self.jobs.set(id, {
+            id,
+            user_id,
+            chat_id,
+            status_message_id,
+            drive_url,
+            hashtag,
+            status: "queued",
+            files_json: null,
+            elapsed_seconds: null,
+            error_message: null,
+            created_at,
+            updated_at,
+          });
+          return { meta: { changes: 1 } };
+        }
+        if (sql.includes("SET status = 'running'")) {
+          const [updated_at, id] = args as [string, string];
+          const job = self.jobs.get(id);
+          if (job && job.status === "queued") {
+            job.status = "running";
+            job.updated_at = updated_at;
+            return { meta: { changes: 1 } };
+          }
+          return { meta: { changes: 0 } };
+        }
+        if (sql.includes("WHERE status IN ('queued', 'running') AND updated_at < ?")) {
+          const [now, cutoff] = args as [string, string];
+          let changes = 0;
+          for (const job of self.jobs.values()) {
+            if ((job.status === "queued" || job.status === "running") && job.updated_at < cutoff) {
+              job.status = "failed";
+              job.error_message =
+                "Timeout: job melewati batas 15 menit (mesin render idle/restart)";
+              job.updated_at = now;
+              changes += 1;
+            }
+          }
+          return { meta: { changes } };
+        }
+        if (sql.includes("WHERE status IN ('queued', 'running')")) {
+          const [now] = args as [string];
+          let changes = 0;
+          for (const job of self.jobs.values()) {
+            if (job.status === "queued" || job.status === "running") {
+              job.status = "failed";
+              job.error_message = "Direset manual melalui tombol /status Telegram";
+              job.updated_at = now;
+              changes += 1;
+            }
+          }
+          return { meta: { changes } };
+        }
+        if (sql.includes("UPDATE jobs") && sql.includes("files_json")) {
+          const [status, filesJson, elapsedSeconds, errorMessage, updated_at, id] = args as [
+            JobRow["status"],
+            string | null,
+            number | null,
+            string | null,
+            string,
+            string,
+          ];
+          const job = self.jobs.get(id);
+          if (!job) return { meta: { changes: 0 } };
+          job.status = status;
+          if (filesJson !== null) job.files_json = filesJson;
+          if (elapsedSeconds !== null) job.elapsed_seconds = elapsedSeconds;
+          job.error_message = errorMessage;
+          job.updated_at = updated_at;
+          return { meta: { changes: 1 } };
+        }
+        return { meta: { changes: 0 } };
+      },
+    });
     return {
+      ...makeExecutor([]),
       bind(...args: unknown[]) {
-        return {
-          async first<T>(): Promise<T | null> {
-            if (sql.includes("FROM user_sessions WHERE user_id = ?")) {
-              return (self.sessions.get(String(args[0])) ?? null) as T | null;
-            }
-            if (sql.includes("FROM jobs WHERE id = ?")) {
-              return (self.jobs.get(String(args[0])) ?? null) as T | null;
-            }
-            if (sql.includes("COUNT(*) AS cnt FROM jobs")) {
-              let cnt = 0;
-              for (const j of self.jobs.values()) {
-                if (j.status === "queued" || j.status === "running") cnt += 1;
-              }
-              return { cnt } as T;
-            }
-            if (sql.includes("FROM jobs ORDER BY created_at DESC LIMIT 1")) {
-              const all = [...self.jobs.values()].sort((a, b) =>
-                b.created_at.localeCompare(a.created_at),
-              );
-              return (all[0] ?? null) as T | null;
-            }
-            return null;
-          },
-          async all<T>(): Promise<{ results: T[] }> {
-            if (sql.includes("FROM user_sessions") && sql.includes("state = 'WAKING_RENDER'")) {
-              const cutoff = String(args[0]);
-              const rows = [...self.sessions.values()]
-                .filter((s) => s.state === "WAKING_RENDER" && s.updated_at >= cutoff)
-                .sort((a, b) => a.updated_at.localeCompare(b.updated_at));
-              return { results: rows as unknown as T[] };
-            }
-            if (sql.includes("FROM jobs") && sql.includes("status = 'queued'")) {
-              const limit = Number(args[0] ?? 5);
-              const rows = [...self.jobs.values()]
-                .filter((j) => j.status === "queued")
-                .sort((a, b) => a.created_at.localeCompare(b.created_at))
-                .slice(0, limit)
-                .map((j) => ({ id: j.id }));
-              return { results: rows as unknown as T[] };
-            }
-            return { results: [] };
-          },
-          async run() {
-            if (sql.includes("INSERT INTO user_sessions")) {
-              const [user_id, chat_id, state, pending_drive_url, wake_message_id, updated_at] =
-                args as [
-                  string,
-                  string,
-                  UserSessionRow["state"],
-                  string | null,
-                  number | null,
-                  string,
-                ];
-              self.sessions.set(user_id, {
-                user_id,
-                chat_id,
-                state,
-                pending_drive_url,
-                wake_message_id,
-                updated_at,
-              });
-              return { meta: { changes: 1 } };
-            }
-            if (sql.includes("UPDATE user_sessions") && sql.includes("SET state = 'ASK_DRIVE_URL'")) {
-              const [updated_at, user_id] = args as [string, string];
-              const existing = self.sessions.get(user_id);
-              if (existing && existing.state === "WAKING_RENDER") {
-                existing.state = "ASK_DRIVE_URL";
-                existing.pending_drive_url = null;
-                existing.updated_at = updated_at;
-                return { meta: { changes: 1 } };
-              }
-              return { meta: { changes: 0 } };
-            }
-            if (sql.includes("DELETE FROM user_sessions")) {
-              const deleted = self.sessions.delete(String(args[0]));
-              return { meta: { changes: deleted ? 1 : 0 } };
-            }
-            if (sql.includes("INSERT INTO jobs")) {
-              const [
-                id,
-                user_id,
-                chat_id,
-                status_message_id,
-                drive_url,
-                hashtag,
-                created_at,
-                updated_at,
-              ] = args as [string, string, string, number | null, string, string, string, string];
-              self.jobs.set(id, {
-                id,
-                user_id,
-                chat_id,
-                status_message_id,
-                drive_url,
-                hashtag,
-                status: "queued",
-                files_json: null,
-                elapsed_seconds: null,
-                error_message: null,
-                created_at,
-                updated_at,
-              });
-              return { meta: { changes: 1 } };
-            }
-            if (sql.includes("SET status = 'running'")) {
-              const [updated_at, id] = args as [string, string];
-              const job = self.jobs.get(id);
-              if (job && job.status === "queued") {
-                job.status = "running";
-                job.updated_at = updated_at;
-                return { meta: { changes: 1 } };
-              }
-              return { meta: { changes: 0 } };
-            }
-            if (sql.includes("UPDATE jobs") && sql.includes("files_json")) {
-              const [status, filesJson, elapsedSeconds, errorMessage, updated_at, id] = args as [
-                JobRow["status"],
-                string | null,
-                number | null,
-                string | null,
-                string,
-                string,
-              ];
-              const job = self.jobs.get(id);
-              if (!job) return { meta: { changes: 0 } };
-              job.status = status;
-              if (filesJson !== null) job.files_json = filesJson;
-              if (elapsedSeconds !== null) job.elapsed_seconds = elapsedSeconds;
-              job.error_message = errorMessage;
-              job.updated_at = updated_at;
-              return { meta: { changes: 1 } };
-            }
-            return { meta: { changes: 0 } };
-          },
-        };
+        return makeExecutor(args);
       },
     };
   }
@@ -623,5 +658,177 @@ describe("worker HTTP routes & wake-first Render flow", () => {
     expect(
       tgEdits.some((t) => t.includes("Folder Google Drive tidak dapat diakses publik")),
     ).toBe(true);
+  });
+
+  it("blocks new jobs while an active job is running, expires stale jobs > 15m, and resets via Reset Job Macet button", async () => {
+    const db = new InMemoryD1Mock();
+    const env = createTestEnv(db);
+    const tgMessages: Array<{ method: string; body: Record<string, unknown> }> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const body =
+          typeof init?.body === "string"
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : {};
+        if (url.includes("api.telegram.org")) {
+          tgMessages.push({ method: url.split("/").pop() ?? "", body });
+          return Response.json({ ok: true, result: { message_id: 950 } });
+        }
+        if (url.endsWith("/health")) {
+          return Response.json({ ok: true });
+        }
+        return new Response("not found", { status: 404 });
+      }),
+    );
+
+    const nowIso = new Date().toISOString();
+    db.jobs.set("active-job-12345678", {
+      id: "active-job-12345678",
+      user_id: "1257385840",
+      chat_id: "1257385840",
+      status_message_id: 100,
+      drive_url: "https://drive.google.com/drive/folders/a",
+      hashtag: "#Active",
+      status: "running",
+      files_json: null,
+      elapsed_seconds: null,
+      error_message: null,
+      created_at: nowIso,
+      updated_at: nowIso,
+    });
+
+    // 1. Klik Start saat ada job aktif -> ditolak, sesi tidak dibuat, tombol Reset muncul
+    await sendWebhook(env, {
+      update_id: 400,
+      callback_query: {
+        id: "cb-locked",
+        from: { id: 1257385840 },
+        message: { message_id: 80, chat: { id: 1257385840 } },
+        data: CALLBACK_START_FLOW,
+      },
+    });
+    expect(db.sessions.size).toBe(0);
+    const lockMsg = tgMessages.find(
+      (m) => m.method === "sendMessage" && String(m.body.text).includes("sedang diproses"),
+    );
+    expect(lockMsg).toBeDefined();
+    expect(JSON.stringify(lockMsg?.body.reply_markup)).toContain(CALLBACK_RESET_ACTIVE_JOBS);
+
+    // 2. Submit hashtag (double guard) juga ditolak saat ada job aktif
+    db.sessions.set("1257385840", {
+      user_id: "1257385840",
+      chat_id: "1257385840",
+      state: "ASK_HASHTAG",
+      pending_drive_url: "https://drive.google.com/drive/folders/b",
+      wake_message_id: null,
+      updated_at: nowIso,
+    });
+    await sendWebhook(env, {
+      update_id: 401,
+      message: {
+        message_id: 81,
+        from: { id: 1257385840 },
+        chat: { id: 1257385840 },
+        text: "#SecondJob",
+      },
+    });
+    expect(db.jobs.size).toBe(1);
+    expect(db.sessions.size).toBe(0);
+
+    // 3. Klik tombol Reset Job Macet -> job aktif jadi failed & bot kembali Idle
+    await sendWebhook(env, {
+      update_id: 402,
+      callback_query: {
+        id: "cb-reset",
+        from: { id: 1257385840 },
+        message: { message_id: 950, chat: { id: 1257385840 } },
+        data: CALLBACK_RESET_ACTIVE_JOBS,
+      },
+    });
+    expect(db.jobs.get("active-job-12345678")?.status).toBe("failed");
+
+    // 4. Stale job (> 15 menit) otomatis expire saat GET /internal/jobs/pending
+    const oldIso = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+    db.jobs.set("stale-job-12345678", {
+      id: "stale-job-12345678",
+      user_id: "1257385840",
+      chat_id: "1257385840",
+      status_message_id: 101,
+      drive_url: "https://drive.google.com/drive/folders/stale",
+      hashtag: "#Stale",
+      status: "queued",
+      files_json: null,
+      elapsed_seconds: null,
+      error_message: null,
+      created_at: oldIso,
+      updated_at: oldIso,
+    });
+
+    const { ctx } = createMockCtx();
+    const pendingRes = await worker.fetch(
+      new Request("https://example.workers.dev/internal/jobs/pending", {
+        method: "GET",
+        headers: { "X-Callback-Secret": env.WORKER_CALLBACK_SECRET },
+      }),
+      env,
+      ctx,
+    );
+    expect(pendingRes.status).toBe(200);
+    expect(await pendingRes.json()).toEqual({ ok: true, job_ids: [] });
+    expect(db.jobs.get("stale-job-12345678")?.status).toBe("failed");
+  });
+
+  it("formats UTC ISO timestamps to WITA (UTC+8) and displays WITA in /status", async () => {
+    expect(formatWitaTimestamp("2026-12-25T02:24:04.000Z")).toBe("25-12-2026 10:24:04 WITA");
+    expect(formatWitaTimestamp("2026-12-24T17:30:05.000Z")).toBe("25-12-2026 01:30:05 WITA");
+    expect(formatWitaTimestamp("not-a-date")).toBe("not-a-date");
+
+    const db = new InMemoryD1Mock();
+    const env = createTestEnv(db);
+    const sentMessages: string[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("/sendMessage")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { text?: string };
+          sentMessages.push(body.text ?? "");
+          return Response.json({ ok: true, result: { message_id: 700 } });
+        }
+        return new Response("not found", { status: 404 });
+      }),
+    );
+
+    db.jobs.set("completed-job-12345678", {
+      id: "completed-job-12345678",
+      user_id: "1257385840",
+      chat_id: "1257385840",
+      status_message_id: 200,
+      drive_url: "https://drive.google.com/drive/folders/done",
+      hashtag: "#WitaTest",
+      status: "completed",
+      files_json: JSON.stringify([{ name: "video_1.mp4", size: "9.02 MB" }]),
+      elapsed_seconds: 56.2,
+      error_message: null,
+      created_at: "2026-12-25T02:23:08.000Z",
+      updated_at: "2026-12-25T02:24:04.000Z",
+    });
+
+    await sendWebhook(env, {
+      update_id: 500,
+      message: {
+        message_id: 201,
+        from: { id: 1257385840 },
+        chat: { id: 1257385840 },
+        text: "/status",
+      },
+    });
+
+    expect(sentMessages.some((m) => m.includes("25-12-2026 10:24:04 WITA"))).toBe(true);
+    expect(sentMessages.some((m) => m.includes("2026-12-25T02:24:04.000Z"))).toBe(false);
   });
 });

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -18,13 +19,21 @@ IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 MAX_PHOTOS = 2
 
 
-def _env_int(name: str, default: int, min_value: int = 0) -> int:
+def _env_int(
+    name: str,
+    default: int,
+    min_value: int = 0,
+    max_value: int | None = None,
+) -> int:
     raw = os.getenv(name, "").strip()
     if not raw:
         return default
     try:
         value = int(raw)
-        return max(min_value, value)
+        value = max(min_value, value)
+        if max_value is not None:
+            value = min(max_value, value)
+        return value
     except ValueError:
         return default
 
@@ -53,11 +62,17 @@ VIDEO_WIDTH = _even(_env_int("VIDEO_WIDTH", 1080, 360))
 VIDEO_HEIGHT = _even(_env_int("VIDEO_HEIGHT", 1920, 640))
 VIDEO_FPS = _env_int("VIDEO_FPS", 30, 15)
 VIDEO_DURATION = _env_int("VIDEO_DURATION", 15, 3)
+MAX_VIDEOS = _env_int("MAX_VIDEOS", MAX_PHOTOS, 1)
 AUDIO_FADE_OUT_DURATION = min(_env_int("AUDIO_FADE_OUT_DURATION", 1, 0), max(0, VIDEO_DURATION - 1))
 ZOOM_INCREMENT = _env_float("ZOOM_INCREMENT", 0.15, 0.0)  # Slow zoom-in dari 1.00x ke 1.15x
 ZOOM_SUPERSAMPLE = _env_float("ZOOM_SUPERSAMPLE", 1.5, 1.0)
 FFMPEG_PRESET = _env_str("FFMPEG_PRESET", "veryfast")
 FFMPEG_THREADS = _env_int("FFMPEG_THREADS", 0, 0)
+
+APP_TZ_OFFSET_HOURS = _env_int("APP_TZ_OFFSET_HOURS", 8, min_value=-12, max_value=14)
+APP_TZ_LABEL = _env_str("APP_TZ_LABEL", "WITA")
+APP_TIMEZONE = timezone(timedelta(hours=APP_TZ_OFFSET_HOURS))
+TIMESTAMP_FORMAT = "%d-%m-%Y %H:%M:%S"
 
 
 @dataclass(frozen=True)
@@ -137,3 +152,26 @@ def format_duration(seconds: float) -> str:
         rem_seconds = seconds % 60
         return f"{minutes} menit {rem_seconds:.1f} detik"
     return f"{seconds:.1f} detik"
+
+
+def now_local() -> datetime:
+    """Kembalikan waktu saat ini pada zona waktu aplikasi (default WITA / UTC+8)."""
+    return datetime.now(APP_TIMEZONE)
+
+
+def format_timestamp(dt: datetime | None = None) -> str:
+    """Format datetime ke string lokal aplikasi (contoh: 25-12-2026 10:24:04 WITA)."""
+    if dt is None:
+        local_dt = now_local()
+    elif dt.tzinfo is not None:
+        local_dt = dt.astimezone(APP_TIMEZONE)
+    else:
+        local_dt = dt.replace(tzinfo=APP_TIMEZONE)
+
+    formatted = local_dt.strftime(TIMESTAMP_FORMAT)
+    return f"{formatted} {APP_TZ_LABEL}".strip()
+
+
+def format_epoch_timestamp(timestamp: float) -> str:
+    """Format UNIX epoch timestamp ke string lokal aplikasi."""
+    return format_timestamp(datetime.fromtimestamp(timestamp, tz=APP_TIMEZONE))

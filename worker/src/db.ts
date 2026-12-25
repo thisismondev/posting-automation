@@ -150,6 +150,37 @@ export async function listQueuedJobs(db: D1Database, limit = 5): Promise<string[
   return (res.results ?? []).map((row) => row.id);
 }
 
+export async function expireStaleJobs(db: D1Database, maxAgeMinutes = 15): Promise<number> {
+  const now = new Date().toISOString();
+  const cutoffIso = new Date(Date.now() - maxAgeMinutes * 60 * 1000).toISOString();
+  const res = await db
+    .prepare(
+      `UPDATE jobs
+       SET status = 'failed',
+           error_message = 'Timeout: job melewati batas 15 menit (mesin render idle/restart)',
+           updated_at = ?
+       WHERE status IN ('queued', 'running') AND updated_at < ?`,
+    )
+    .bind(now, cutoffIso)
+    .run();
+  return res.meta?.changes ?? 0;
+}
+
+export async function resetActiveJobs(db: D1Database): Promise<number> {
+  const now = new Date().toISOString();
+  const res = await db
+    .prepare(
+      `UPDATE jobs
+       SET status = 'failed',
+           error_message = 'Direset manual melalui tombol /status Telegram',
+           updated_at = ?
+       WHERE status IN ('queued', 'running')`,
+    )
+    .bind(now)
+    .run();
+  return res.meta?.changes ?? 0;
+}
+
 export async function updateJobResult(
   db: D1Database,
   params: {

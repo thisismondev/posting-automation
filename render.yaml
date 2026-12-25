@@ -7,6 +7,12 @@ services:
     healthCheckPath: /health
     autoDeploy: true
     envVars:
+      - key: TZ
+        value: Asia/Makassar
+      - key: APP_TZ_OFFSET_HOURS
+        value: "8"
+      - key: APP_TZ_LABEL
+        value: WITA
       - key: VIDEO_WIDTH
         value: "1080"
       - key: VIDEO_HEIGHT

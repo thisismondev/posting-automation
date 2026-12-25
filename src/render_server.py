@@ -242,6 +242,16 @@ def _startup_sync(
         )
 
 
+def normalize_worker_base_url(raw_url: str) -> str:
+    """Pastikan WORKER_BASE_URL bersih dan selalu diawali http:// atau https://."""
+    cleaned = raw_url.strip().strip('"').strip("'").rstrip("/")
+    if not cleaned:
+        raise RuntimeError("Environment variable wajib 'WORKER_BASE_URL' belum diatur.")
+    if not cleaned.lower().startswith(("http://", "https://")):
+        cleaned = f"https://{cleaned}"
+    return cleaned
+
+
 def _require_env(name: str) -> str:
     value = os.getenv(name, "").strip()
     if not value:
@@ -253,7 +263,7 @@ def main() -> int:
     configure_console()
 
     bot_token = _require_env("TELEGRAM_BOT_TOKEN")
-    worker_base_url = _require_env("WORKER_BASE_URL")
+    worker_base_url = normalize_worker_base_url(_require_env("WORKER_BASE_URL"))
     callback_secret = _require_env("WORKER_CALLBACK_SECRET")
 
     port_raw = os.getenv("PORT", "10000").strip()

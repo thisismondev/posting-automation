@@ -84,7 +84,6 @@ export interface JobCallbackPayload {
   job_id: string;
   status: "completed" | "failed";
   elapsed_seconds?: number;
-  finished_at?: string;
   files?: JobFileMeta[];
   error_message?: string;
   telegram_notified?: boolean;

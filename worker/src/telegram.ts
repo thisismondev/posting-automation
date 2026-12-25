@@ -5,6 +5,7 @@ const TELEGRAM_API_BASE = "https://api.telegram.org";
 export const CALLBACK_START_FLOW = "start_render_flow";
 export const CALLBACK_CHECK_WAKE = "check_render_wake";
 export const CALLBACK_CANCEL_FLOW = "cancel_flow";
+export const CALLBACK_RESET_ACTIVE_JOBS = "reset_active_jobs";
 
 export const START_BUTTON_MARKUP: InlineKeyboardMarkup = {
   inline_keyboard: [[{ text: "🚀 Start", callback_data: CALLBACK_START_FLOW }]],
@@ -18,6 +19,13 @@ export const CANCEL_BUTTON_MARKUP: InlineKeyboardMarkup = {
   inline_keyboard: [[{ text: "❌ Batal", callback_data: CALLBACK_CANCEL_FLOW }]],
 };
 
+export const STATUS_ACTIVE_BUTTON_MARKUP: InlineKeyboardMarkup = {
+  inline_keyboard: [
+    [{ text: "🧹 Reset Job Macet", callback_data: CALLBACK_RESET_ACTIVE_JOBS }],
+    [{ text: "🚀 Start", callback_data: CALLBACK_START_FLOW }],
+  ],
+};
+
 export const WAKE_WAIT_BUTTON_MARKUP: InlineKeyboardMarkup = {
   inline_keyboard: [
     [
@@ -26,15 +34,6 @@ export const WAKE_WAIT_BUTTON_MARKUP: InlineKeyboardMarkup = {
     ],
   ],
 };
-
-export const BOT_COMMANDS = [
-  { command: "start", description: "Tampilkan tombol Start untuk buat konten" },
-  { command: "status", description: "Cek status render & riwayat terakhir" },
-  { command: "audio", description: "Lihat daftar musik MP3 yang tersedia" },
-  { command: "id", description: "Cek Telegram User ID Anda" },
-  { command: "batal", description: "Batalkan proses yang sedang berjalan" },
-  { command: "help", description: "Panduan penggunaan bot" },
-] as const;
 
 export const WELCOME_START_HTML =
   "👋 <b>Generator Konten Harian</b>\n\n" +

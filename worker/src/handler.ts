@@ -3,9 +3,11 @@ import {
   clearUserSession,
   countActiveJobs,
   createJob,
+  expireStaleJobs,
   getLatestJob,
   getUserSession,
   promoteWakingSessionToAskDrive,
+  resetActiveJobs,
   updateJobResult,
   upsertUserSession,
 } from "./db.ts";
@@ -22,11 +24,13 @@ import {
   ASK_DRIVE_READY_HTML,
   CALLBACK_CANCEL_FLOW,
   CALLBACK_CHECK_WAKE,
+  CALLBACK_RESET_ACTIVE_JOBS,
   CALLBACK_START_FLOW,
   CANCEL_BUTTON_MARKUP,
   HELP_TEXT,
   START_AGAIN_BUTTON_MARKUP,
   START_BUTTON_MARKUP,
+  STATUS_ACTIVE_BUTTON_MARKUP,
   WAKE_WAIT_BUTTON_MARKUP,
   WELCOME_START_HTML,
   answerCallbackQuery,
@@ -42,6 +46,21 @@ import type {
 } from "./types.ts";
 
 const WAKE_STALE_MS = 3 * 60 * 1000;
+const STALE_JOB_MINUTES = 15;
+const WITA_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+export function formatWitaTimestamp(isoString: string): string {
+  const parsedMs = Date.parse(isoString);
+  if (!Number.isFinite(parsedMs)) {
+    return isoString;
+  }
+  const wita = new Date(parsedMs + WITA_OFFSET_MS);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return (
+    `${pad(wita.getUTCDate())}-${pad(wita.getUTCMonth() + 1)}-${wita.getUTCFullYear()} ` +
+    `${pad(wita.getUTCHours())}:${pad(wita.getUTCMinutes())}:${pad(wita.getUTCSeconds())} WITA`
+  );
+}
 
 function extractCommand(text: string): string | null {
   const match = /^\/([a-zA-Z0-9_]+)(?:@\w+)?\b/.exec(text.trim());
@@ -114,6 +133,21 @@ async function enqueueRenderJob(
   hashtag: string,
 ): Promise<void> {
   await clearUserSession(env.DB, userId);
+
+  await expireStaleJobs(env.DB, STALE_JOB_MINUTES);
+  const activeCount = await countActiveJobs(env.DB);
+  if (activeCount > 0) {
+    await sendTelegramMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      `⏳ <b>Tidak dapat menambah job baru</b> karena masih ada ${activeCount} job yang sedang diproses.\n` +
+        "Mohon tunggu hingga selesai sebelum memulai job berikutnya.\n\n" +
+        "<i>Jika job terasa macet, tekan tombol di bawah untuk mereset.</i>",
+      "HTML",
+      STATUS_ACTIVE_BUTTON_MARKUP,
+    );
+    return;
+  }
 
   const statusMessageId = await sendTelegramMessage(
     env.TELEGRAM_BOT_TOKEN,
@@ -188,6 +222,7 @@ async function enqueueRenderJob(
 }
 
 async function handleStatusCommand(env: WorkerEnv, chatId: string): Promise<void> {
+  await expireStaleJobs(env.DB, STALE_JOB_MINUTES);
   const [activeCount, latest] = await Promise.all([
     countActiveJobs(env.DB),
     getLatestJob(env.DB),
@@ -232,7 +267,7 @@ async function handleStatusCommand(env: WorkerEnv, chatId: string): Promise<void
     latestSection =
       `<b>Job terakhir:</b>\n` +
       `• Status: ${statusBadge}${durationLine}${errorLine}\n` +
-      `• Diperbarui: <code>${escapeHtml(latest.updated_at)}</code>` +
+      `• Diperbarui: <code>${escapeHtml(formatWitaTimestamp(latest.updated_at))}</code>` +
       filesInfo;
   }
 
@@ -241,7 +276,7 @@ async function handleStatusCommand(env: WorkerEnv, chatId: string): Promise<void
     chatId,
     `📊 <b>Status Bot (Cloudflare + Render)</b>\n• Kondisi: ${botState}\n\n${latestSection}`,
     "HTML",
-    START_BUTTON_MARKUP,
+    activeCount > 0 ? STATUS_ACTIVE_BUTTON_MARKUP : START_BUTTON_MARKUP,
   );
 }
 
@@ -300,6 +335,26 @@ async function handleStartWakeFlow(
 ): Promise<void> {
   const userId = String(callbackQuery.from.id);
   const chatId = String(callbackQuery.message?.chat.id ?? callbackQuery.from.id);
+
+  await expireStaleJobs(env.DB, STALE_JOB_MINUTES);
+  const activeCount = await countActiveJobs(env.DB);
+  if (activeCount > 0) {
+    await answerCallbackQuery(
+      env.TELEGRAM_BOT_TOKEN,
+      callbackQuery.id,
+      "⏳ Masih ada job yang sedang berjalan!",
+    );
+    await sendTelegramMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      `⏳ <b>Masih ada ${activeCount} job yang sedang diproses.</b>\n` +
+        "Mohon tunggu sampai selesai sebelum membuat job baru.\n\n" +
+        "<i>Gunakan /status untuk memantau, atau tekan tombol di bawah jika job macet.</i>",
+      "HTML",
+      STATUS_ACTIVE_BUTTON_MARKUP,
+    );
+    return;
+  }
 
   await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, callbackQuery.id, "Membangunkan mesin render...");
 
@@ -415,6 +470,32 @@ async function handleCancelCallback(
   );
 }
 
+async function handleResetActiveJobsCallback(
+  env: WorkerEnv,
+  callbackQuery: TelegramCallbackQuery,
+): Promise<void> {
+  const userId = String(callbackQuery.from.id);
+  const chatId = String(callbackQuery.message?.chat.id ?? callbackQuery.from.id);
+  const resetCount = await resetActiveJobs(env.DB);
+  await clearUserSession(env.DB, userId);
+  await answerCallbackQuery(
+    env.TELEGRAM_BOT_TOKEN,
+    callbackQuery.id,
+    resetCount > 0 ? `✅ ${resetCount} job direset.` : "Tidak ada job aktif.",
+  );
+  const text =
+    resetCount > 0
+      ? `✅ <b>${resetCount} job aktif berhasil direset.</b>\nKondisi bot kini 🟢 <b>Siap (Idle)</b>.\n\nTekan tombol <b>🚀 Start</b> untuk membuat konten baru.`
+      : "ℹ️ Tidak ada job aktif yang perlu direset.\nKondisi bot kini 🟢 <b>Siap (Idle)</b>.";
+  await editOrSendHtml(
+    env.TELEGRAM_BOT_TOKEN,
+    chatId,
+    callbackQuery.message?.message_id ?? null,
+    text,
+    START_BUTTON_MARKUP,
+  );
+}
+
 async function handleCallbackQuery(
   callbackQuery: TelegramCallbackQuery,
   env: WorkerEnv,
@@ -439,6 +520,10 @@ async function handleCallbackQuery(
   }
   if (data === CALLBACK_CANCEL_FLOW) {
     await handleCancelCallback(env, callbackQuery);
+    return;
+  }
+  if (data === CALLBACK_RESET_ACTIVE_JOBS) {
+    await handleResetActiveJobsCallback(env, callbackQuery);
     return;
   }
 

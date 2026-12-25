@@ -3,6 +3,9 @@ FROM python:3.11-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PORT=10000 \
+    TZ=Asia/Makassar \
+    APP_TZ_OFFSET_HOURS=8 \
+    APP_TZ_LABEL=WITA \
     VIDEO_WIDTH=1080 \
     VIDEO_HEIGHT=1920 \
     FFMPEG_PRESET=superfast \
@@ -10,7 +13,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     ZOOM_SUPERSAMPLE=1.0
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg \
+    && apt-get install -y --no-install-recommends ffmpeg tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
