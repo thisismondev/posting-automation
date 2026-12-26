@@ -10,6 +10,7 @@ from pathlib import Path
 
 from src.config import (
     AUDIO_FADE_OUT_DURATION,
+    FFMPEG_CRF,
     FFMPEG_PRESET,
     FFMPEG_THREADS,
     VIDEO_DURATION,
@@ -71,7 +72,13 @@ def compose_vertical_frame(
 
     try:
         with Image.open(image_path) as raw_img:
+            # Kurangi pemakaian RAM untuk foto DSLR/HP beresolusi sangat besar
+            if raw_img.format == "JPEG":
+                raw_img.draft("RGB", (canvas_w * 2, canvas_h * 2))
             oriented = ImageOps.exif_transpose(raw_img).convert("RGB")
+            max_dim = max(canvas_w, canvas_h) * 2
+            if max(oriented.width, oriented.height) > max_dim:
+                oriented.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
 
         blur_w = max(120, canvas_w // 4)
         blur_h = max(214, canvas_h // 4)
@@ -169,7 +176,7 @@ def render_ken_burns_video(
             "-preset",
             FFMPEG_PRESET,
             "-crf",
-            "23",
+            str(FFMPEG_CRF),
             "-maxrate",
             maxrate,
             "-bufsize",

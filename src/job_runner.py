@@ -8,6 +8,7 @@ import random
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -74,21 +75,30 @@ def upload_media_to_worker_r2(
     job_id: str,
     file_path: Path,
 ) -> dict[str, Any] | None:
-    """Unggah file media sementara ke Worker -> Cloudflare R2 (non-fatal bila R2 belum aktif)."""
+    """Unggah file media sementara ke Worker -> Cloudflare R2 secara streaming (hemat RAM)."""
     content_type = _infer_content_type(file_path)
+    file_size = file_path.stat().st_size
     url = f"{worker_base_url.rstrip('/')}/internal/media/{job_id}/{file_path.name}"
+
+    def _iter_chunks(path: Path, chunk_size: int = 256 * 1024):
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(chunk_size)
+                if not chunk:
+                    break
+                yield chunk
 
     for attempt in range(1, UPLOAD_MAX_ATTEMPTS + 1):
         try:
-            raw_bytes = file_path.read_bytes()
             with httpx.Client(timeout=httpx.Timeout(120.0, connect=30.0)) as client:
                 resp = client.put(
                     url,
                     headers={
                         "X-Callback-Secret": callback_secret,
                         "Content-Type": content_type,
+                        "Content-Length": str(file_size),
                     },
-                    content=raw_bytes,
+                    content=_iter_chunks(file_path),
                 )
             if resp.status_code == 503:
                 print(
@@ -103,7 +113,7 @@ def upload_media_to_worker_r2(
                     "name": file_path.name,
                     "r2_key": str(data["r2_key"]),
                     "content_type": str(data.get("content_type") or content_type),
-                    "size_bytes": int(data.get("size_bytes") or len(raw_bytes)),
+                    "size_bytes": int(data.get("size_bytes") or file_size),
                 }
         except Exception as exc:
             if attempt < UPLOAD_MAX_ATTEMPTS:
@@ -420,27 +430,30 @@ def run_job_by_id(
             selected_photos = download_and_select_photos(clean_url, job_tmp)
             total_photos = len(selected_photos)
 
-            # 2. Kirim foto lebih dulu agar user langsung menerima hasil foto
+            # 2. Kirim foto ke Telegram & stage ke R2 secara paralel
             for idx, photo_path in enumerate(selected_photos, start=1):
                 photo_size = format_size(photo_path)
                 update_status(f"📤 [2/4] Mengirim foto {idx}/{total_photos} ({photo_size})...")
                 tg.safe_chat_action(job.chat_id, "upload_photo")
-                tg.send_photo_or_document(
-                    job.chat_id,
-                    photo_path,
-                    caption=f"Foto {idx}/{total_photos} ({photo_path.name})",
-                )
-                staged_photo = upload_media_to_worker_r2(
-                    worker_base_url,
-                    callback_secret,
-                    job.job_id,
-                    photo_path,
-                )
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    r2_future = pool.submit(
+                        upload_media_to_worker_r2,
+                        worker_base_url,
+                        callback_secret,
+                        job.job_id,
+                        photo_path,
+                    )
+                    tg.send_photo_or_document(
+                        job.chat_id,
+                        photo_path,
+                        caption=f"Foto {idx}/{total_photos} ({photo_path.name})",
+                    )
+                    staged_photo = r2_future.result()
                 if staged_photo is not None:
                     staged_photos.append(staged_photo)
                 files_meta.append({"name": photo_path.name, "size": photo_size})
 
-            # 3. Render & kirim video satu per satu (progressive delivery + hemat disk/RAM)
+            # 3. Render & kirim video satu per satu (progressive delivery + upload paralel + hemat RAM)
             photos_for_video = selected_photos[:MAX_VIDEOS]
             total_videos = len(photos_for_video)
             for idx, photo_path in enumerate(photos_for_video, start=1):
@@ -459,18 +472,21 @@ def run_job_by_id(
                     f"📤 [3/4] Mengirim video {idx}/{total_videos} ({video_size}) ke Telegram..."
                 )
                 tg.safe_chat_action(job.chat_id, "upload_video")
-                tg.send_video(
-                    job.chat_id,
-                    video_path,
-                    caption=f"Video {idx}/{total_videos} ({video_path.name})",
-                    thumbnail_path=thumb_path,
-                )
-                staged_video = upload_media_to_worker_r2(
-                    worker_base_url,
-                    callback_secret,
-                    job.job_id,
-                    video_path,
-                )
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    r2_future = pool.submit(
+                        upload_media_to_worker_r2,
+                        worker_base_url,
+                        callback_secret,
+                        job.job_id,
+                        video_path,
+                    )
+                    tg.send_video(
+                        job.chat_id,
+                        video_path,
+                        caption=f"Video {idx}/{total_videos} ({video_path.name})",
+                        thumbnail_path=thumb_path,
+                    )
+                    staged_video = r2_future.result()
                 if staged_video is not None:
                     staged_videos.append(staged_video)
 

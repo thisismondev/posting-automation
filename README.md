@@ -115,8 +115,9 @@ Posting Misi/
 | `TZ` | `Asia/Makassar` (zona waktu container) |
 | `APP_TZ_OFFSET_HOURS` | `8` (offset jam dari UTC) |
 | `APP_TZ_LABEL` | `WITA` (label zona waktu pada output Telegram) |
-| `VIDEO_WIDTH` / `VIDEO_HEIGHT` | `1080` / `1920` (opsional diturunkan ke `720` / `1280` untuk render lebih cepat) |
-| `FFMPEG_PRESET` / `FFMPEG_THREADS` / `ZOOM_SUPERSAMPLE` | `superfast` / `1` / `1.0` |
+| `VIDEO_WIDTH` / `VIDEO_HEIGHT` / `VIDEO_FPS` | Default Docker/Render: `720` / `1280` / `24` (HD 9:16 cepat & hemat 512 MB RAM; bisa dinaikkan ke `1080`/`1920`/`30`) |
+| `FFMPEG_PRESET` / `FFMPEG_CRF` / `FFMPEG_THREADS` / `ZOOM_SUPERSAMPLE` | Default Docker: `ultrafast` / `25` / `1` / `1.0` |
+| `MAX_VIDEOS` | `2` (set `1` bila ingin 1 video dipakai bersama IG & Threads untuk 2× lebih cepat) |
 
 ### Cloudflare Worker (`worker/cloudflare.config.ts`)
 Secrets yang wajib diset di Cloudflare Worker:

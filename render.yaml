@@ -14,15 +14,21 @@ services:
       - key: APP_TZ_LABEL
         value: WITA
       - key: VIDEO_WIDTH
-        value: "1080"
+        value: "720"
       - key: VIDEO_HEIGHT
-        value: "1920"
+        value: "1280"
+      - key: VIDEO_FPS
+        value: "24"
       - key: FFMPEG_PRESET
-        value: superfast
+        value: ultrafast
+      - key: FFMPEG_CRF
+        value: "25"
       - key: FFMPEG_THREADS
         value: "1"
       - key: ZOOM_SUPERSAMPLE
         value: "1.0"
+      - key: MAX_VIDEOS
+        value: "2"
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: WORKER_BASE_URL

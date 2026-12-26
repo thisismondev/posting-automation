@@ -67,6 +67,7 @@ AUDIO_FADE_OUT_DURATION = min(_env_int("AUDIO_FADE_OUT_DURATION", 1, 0), max(0, 
 ZOOM_INCREMENT = _env_float("ZOOM_INCREMENT", 0.15, 0.0)  # Slow zoom-in dari 1.00x ke 1.15x
 ZOOM_SUPERSAMPLE = _env_float("ZOOM_SUPERSAMPLE", 1.5, 1.0)
 FFMPEG_PRESET = _env_str("FFMPEG_PRESET", "veryfast")
+FFMPEG_CRF = _env_int("FFMPEG_CRF", 24, min_value=18, max_value=32)
 FFMPEG_THREADS = _env_int("FFMPEG_THREADS", 0, 0)
 
 APP_TZ_OFFSET_HOURS = _env_int("APP_TZ_OFFSET_HOURS", 8, min_value=-12, max_value=14)
