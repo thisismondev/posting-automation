@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 from src.config import configure_console, list_audio_files
 from src.job_runner import fetch_pending_job_ids, notify_renderer_ready, run_job_by_id
+from src.publishers import fetch_pending_publish_job_ids, run_publish_job_by_id
 
 JOB_ID_PATTERN = re.compile(r"^[0-9a-fA-F-]{16,64}$")
 MAX_BODY_BYTES = 16 * 1024
@@ -29,14 +30,19 @@ def _secret_matches(provided: str | None, expected: str) -> bool:
 
 
 class RenderJobManager:
-    """Antrean job single-worker agar maksimal 1 proses FFmpeg aktif di 512 MB RAM."""
+    """Antrean job single-worker agar maksimal 1 proses FFmpeg/publish aktif di 512 MB RAM."""
 
-    def __init__(self, job_executor: Callable[[str], bool]) -> None:
+    def __init__(
+        self,
+        job_executor: Callable[[str], bool],
+        publish_executor: Callable[[str], bool] | None = None,
+    ) -> None:
         self._executor = job_executor
-        self._queue: queue.Queue[str | None] = queue.Queue()
+        self._publish_executor = publish_executor
+        self._queue: queue.Queue[tuple[str, str] | None] = queue.Queue()
         self._lock = threading.Lock()
-        self._tracked_ids: set[str] = set()
-        self._current_job_id: str | None = None
+        self._tracked_keys: set[str] = set()
+        self._current_task_key: str | None = None
         self._stop_event = threading.Event()
         self._worker_thread = threading.Thread(
             target=self._worker_loop,
@@ -45,21 +51,29 @@ class RenderJobManager:
         )
         self._worker_thread.start()
 
-    def enqueue(self, job_id: str) -> tuple[bool, int]:
-        """Masukkan job_id ke antrean. Return (newly_added, queue_position)."""
+    def _enqueue_task(self, kind: str, target_id: str) -> tuple[bool, int]:
+        task_key = f"{kind}:{target_id}"
         with self._lock:
-            if job_id in self._tracked_ids:
+            if task_key in self._tracked_keys:
                 pos = self._queue.qsize()
                 return False, pos
-            self._tracked_ids.add(job_id)
-            position = self._queue.qsize() + (1 if self._current_job_id is not None else 0)
-            self._queue.put(job_id)
+            self._tracked_keys.add(task_key)
+            position = self._queue.qsize() + (1 if self._current_task_key is not None else 0)
+            self._queue.put((kind, target_id))
             return True, position
+
+    def enqueue(self, job_id: str) -> tuple[bool, int]:
+        """Masukkan render job_id ke antrean. Return (newly_added, queue_position)."""
+        return self._enqueue_task("render", job_id)
+
+    def enqueue_publish(self, publish_job_id: str) -> tuple[bool, int]:
+        """Masukkan publish_job_id ke antrean. Return (newly_added, queue_position)."""
+        return self._enqueue_task("publish", publish_job_id)
 
     def status(self) -> dict[str, Any]:
         with self._lock:
             return {
-                "busy": self._current_job_id is not None,
+                "busy": self._current_task_key is not None,
                 "queue_size": self._queue.qsize(),
             }
 
@@ -70,26 +84,32 @@ class RenderJobManager:
 
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():
-            job_id = self._queue.get()
-            if job_id is None:
+            item = self._queue.get()
+            if item is None:
                 self._queue.task_done()
                 break
 
+            kind, target_id = item
+            task_key = f"{kind}:{target_id}"
             with self._lock:
-                self._current_job_id = job_id
+                self._current_task_key = task_key
 
             try:
-                self._executor(job_id)
+                if kind == "publish":
+                    if self._publish_executor is not None:
+                        self._publish_executor(target_id)
+                else:
+                    self._executor(target_id)
             except Exception as exc:
                 print(
-                    f"[render_server] Unhandled error on job {job_id}: {exc}",
+                    f"[render_server] Unhandled error on {kind} {target_id}: {exc}",
                     file=sys.stderr,
                     flush=True,
                 )
             finally:
                 with self._lock:
-                    self._current_job_id = None
-                    self._tracked_ids.discard(job_id)
+                    self._current_task_key = None
+                    self._tracked_keys.discard(task_key)
                 self._queue.task_done()
 
 
@@ -146,7 +166,7 @@ def build_handler_class(
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
-            if path != "/render":
+            if path not in ("/render", "/publish"):
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
                 return
 
@@ -169,6 +189,29 @@ def build_handler_class(
                 data = json.loads(raw_body.decode("utf-8"))
             except Exception:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON payload"})
+                return
+
+            if path == "/publish":
+                publish_job_id = data.get("publish_job_id") if isinstance(data, dict) else None
+                if not isinstance(publish_job_id, str) or not JOB_ID_PATTERN.match(
+                    publish_job_id.strip()
+                ):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid publish_job_id"}
+                    )
+                    return
+
+                clean_publish_id = publish_job_id.strip()
+                added, queue_position = manager.enqueue_publish(clean_publish_id)
+                self._send_json(
+                    HTTPStatus.ACCEPTED,
+                    {
+                        "ok": True,
+                        "publish_job_id": clean_publish_id,
+                        "queued": added,
+                        "queue_position": queue_position,
+                    },
+                )
                 return
 
             job_id = data.get("job_id") if isinstance(data, dict) else None
@@ -196,8 +239,9 @@ def create_server(
     port: int,
     callback_secret: str,
     job_executor: Callable[[str], bool],
+    publish_executor: Callable[[str], bool] | None = None,
 ) -> tuple[ThreadingHTTPServer, RenderJobManager]:
-    manager = RenderJobManager(job_executor)
+    manager = RenderJobManager(job_executor, publish_executor=publish_executor)
     handler_cls = build_handler_class(manager, callback_secret)
     server = ThreadingHTTPServer((host, port), handler_cls)
     return server, manager
@@ -241,6 +285,22 @@ def _startup_sync(
             flush=True,
         )
 
+    try:
+        pending_pub_ids = fetch_pending_publish_job_ids(worker_base_url, callback_secret)
+        if pending_pub_ids:
+            print(
+                f"[render_server] Startup sweep menemukan {len(pending_pub_ids)} publish job queued.",
+                flush=True,
+            )
+            for pub_id in pending_pub_ids:
+                manager.enqueue_publish(pub_id)
+    except Exception as exc:
+        print(
+            f"[render_server] Peringatan: startup sweep gagal membaca publish job queued: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+
 
 def normalize_worker_base_url(raw_url: str) -> str:
     """Pastikan WORKER_BASE_URL bersih dan selalu diawali http:// atau https://."""
@@ -278,7 +338,20 @@ def main() -> int:
             callback_secret=callback_secret,
         )
 
-    server, manager = create_server(host, port, callback_secret, executor)
+    def publish_executor(publish_job_id: str) -> bool:
+        return run_publish_job_by_id(
+            publish_job_id=publish_job_id,
+            worker_base_url=worker_base_url,
+            callback_secret=callback_secret,
+        )
+
+    server, manager = create_server(
+        host,
+        port,
+        callback_secret,
+        executor,
+        publish_executor=publish_executor,
+    )
 
     def _handle_signal(_signum: int, _frame: Any) -> None:
         print("[render_server] Menerima sinyal berhenti, menutup server...", flush=True)

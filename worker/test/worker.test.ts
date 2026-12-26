@@ -1,19 +1,104 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { isUserAuthorized, timingSafeSecretEqual } from "../src/auth.ts";
-import { formatWitaTimestamp } from "../src/handler.ts";
+import { decryptSecret, encryptSecret, signMediaUrl, verifyMediaSignature } from "../src/crypto.ts";
+import { formatPublishLinksReport, formatWitaTimestamp } from "../src/handler.ts";
 import worker from "../src/index.ts";
 import { extractDriveUrlAndOptionalHashtag, validateDriveUrl } from "../src/parser.ts";
 import {
   CALLBACK_CANCEL_FLOW,
   CALLBACK_CHECK_WAKE,
+  CALLBACK_PUBLISH_PREFIX,
   CALLBACK_RESET_ACTIVE_JOBS,
   CALLBACK_START_FLOW,
 } from "../src/telegram.ts";
-import type { JobRow, UserSessionRow, WorkerEnv } from "../src/types.ts";
+import type {
+  JobRow,
+  OAuthStateRow,
+  PublishJobRow,
+  SocialAccountRow,
+  UserSessionRow,
+  WorkerEnv,
+} from "../src/types.ts";
+
+class InMemoryR2Mock {
+  objects = new Map<string, { bytes: Uint8Array; contentType: string }>();
+
+  async put(
+    key: string,
+    value: ReadableStream | ArrayBuffer | ArrayBufferView | string | null,
+    options?: { httpMetadata?: { contentType?: string } },
+  ) {
+    let bytes: Uint8Array;
+    if (value instanceof ReadableStream) {
+      const ab = await new Response(value).arrayBuffer();
+      bytes = new Uint8Array(ab);
+    } else if (value instanceof ArrayBuffer) {
+      bytes = new Uint8Array(value);
+    } else if (ArrayBuffer.isView(value)) {
+      bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    } else if (typeof value === "string") {
+      bytes = new TextEncoder().encode(value);
+    } else {
+      bytes = new Uint8Array();
+    }
+    this.objects.set(key, {
+      bytes,
+      contentType: options?.httpMetadata?.contentType ?? "application/octet-stream",
+    });
+    return { key, size: bytes.byteLength };
+  }
+
+  async head(key: string) {
+    const item = this.objects.get(key);
+    if (!item) return null;
+    return {
+      key,
+      size: item.bytes.byteLength,
+      httpMetadata: { contentType: item.contentType },
+    };
+  }
+
+  async get(key: string, options?: { range?: { offset?: number; length?: number } }) {
+    const item = this.objects.get(key);
+    if (!item) return null;
+    const offset = options?.range?.offset ?? 0;
+    const length = options?.range?.length ?? item.bytes.byteLength - offset;
+    const slice = item.bytes.slice(offset, offset + length);
+    return {
+      key,
+      size: slice.byteLength,
+      httpMetadata: { contentType: item.contentType },
+      body: new ReadableStream({
+        start(controller) {
+          controller.enqueue(slice);
+          controller.close();
+        },
+      }),
+    };
+  }
+
+  async list(options?: { prefix?: string }) {
+    const prefix = options?.prefix ?? "";
+    const objects = [...this.objects.keys()]
+      .filter((k) => k.startsWith(prefix))
+      .map((key) => ({ key }));
+    return { objects };
+  }
+
+  async delete(keys: string | string[]) {
+    const arr = Array.isArray(keys) ? keys : [keys];
+    for (const k of arr) {
+      this.objects.delete(k);
+    }
+  }
+}
 
 class InMemoryD1Mock {
   sessions = new Map<string, UserSessionRow>();
   jobs = new Map<string, JobRow>();
+  oauthStates = new Map<string, OAuthStateRow>();
+  socialAccounts = new Map<string, SocialAccountRow>();
+  publishJobs = new Map<string, PublishJobRow>();
 
   prepare(sql: string) {
     const self = this;
@@ -24,6 +109,15 @@ class InMemoryD1Mock {
         }
         if (sql.includes("FROM jobs WHERE id = ?")) {
           return (self.jobs.get(String(args[0])) ?? null) as T | null;
+        }
+        if (sql.includes("FROM oauth_states WHERE state = ?")) {
+          return (self.oauthStates.get(String(args[0])) ?? null) as T | null;
+        }
+        if (sql.includes("FROM social_accounts WHERE provider = ?")) {
+          return (self.socialAccounts.get(String(args[0])) ?? null) as T | null;
+        }
+        if (sql.includes("FROM publish_jobs WHERE id = ?")) {
+          return (self.publishJobs.get(String(args[0])) ?? null) as T | null;
         }
         if (sql.includes("COUNT(*) AS cnt FROM jobs")) {
           let cnt = 0;
@@ -55,6 +149,28 @@ class InMemoryD1Mock {
             .sort((a, b) => a.created_at.localeCompare(b.created_at))
             .slice(0, limit)
             .map((j) => ({ id: j.id }));
+          return { results: rows as unknown as T[] };
+        }
+        if (sql.includes("FROM social_accounts ORDER BY provider ASC")) {
+          const rows = [...self.socialAccounts.values()].sort((a, b) =>
+            a.provider.localeCompare(b.provider),
+          );
+          return { results: rows as unknown as T[] };
+        }
+        if (sql.includes("FROM publish_jobs WHERE render_job_id = ?")) {
+          const renderJobId = String(args[0]);
+          const rows = [...self.publishJobs.values()]
+            .filter((pj) => pj.render_job_id === renderJobId)
+            .sort((a, b) => a.created_at.localeCompare(b.created_at));
+          return { results: rows as unknown as T[] };
+        }
+        if (sql.includes("FROM publish_jobs") && sql.includes("status = 'queued'")) {
+          const limit = Number(args[0] ?? 10);
+          const rows = [...self.publishJobs.values()]
+            .filter((pj) => pj.status === "queued")
+            .sort((a, b) => a.created_at.localeCompare(b.created_at))
+            .slice(0, limit)
+            .map((pj) => ({ id: pj.id }));
           return { results: rows as unknown as T[] };
         }
         return { results: [] };
@@ -160,22 +276,144 @@ class InMemoryD1Mock {
           return { meta: { changes } };
         }
         if (sql.includes("UPDATE jobs") && sql.includes("files_json")) {
-          const [status, filesJson, elapsedSeconds, errorMessage, updated_at, id] = args as [
-            JobRow["status"],
-            string | null,
-            number | null,
-            string | null,
-            string,
-            string,
-          ];
+          const [status, filesJson, manifestJson, elapsedSeconds, errorMessage, updated_at, id] =
+            args as [
+              JobRow["status"],
+              string | null,
+              string | null,
+              number | null,
+              string | null,
+              string,
+              string,
+            ];
           const job = self.jobs.get(id);
           if (!job) return { meta: { changes: 0 } };
           job.status = status;
           if (filesJson !== null) job.files_json = filesJson;
+          if (manifestJson !== null) job.media_manifest_json = manifestJson;
           if (elapsedSeconds !== null) job.elapsed_seconds = elapsedSeconds;
           job.error_message = errorMessage;
           job.updated_at = updated_at;
           return { meta: { changes: 1 } };
+        }
+        if (sql.includes("UPDATE jobs SET report_message_id = ?")) {
+          const [msgId, id] = args as [number, string];
+          const job = self.jobs.get(id);
+          if (job) {
+            job.report_message_id = msgId;
+            return { meta: { changes: 1 } };
+          }
+          return { meta: { changes: 0 } };
+        }
+        if (sql.includes("INSERT INTO oauth_states")) {
+          const [state, provider, user_id, chat_id, expires_at] = args as [
+            string,
+            OAuthStateRow["provider"],
+            string,
+            string,
+            string,
+          ];
+          self.oauthStates.set(state, { state, provider, user_id, chat_id, expires_at });
+          return { meta: { changes: 1 } };
+        }
+        if (sql.includes("DELETE FROM oauth_states")) {
+          const existed = self.oauthStates.delete(String(args[0]));
+          return { meta: { changes: existed ? 1 : 0 } };
+        }
+        if (sql.includes("INSERT INTO social_accounts")) {
+          const [
+            provider,
+            account_id,
+            account_name,
+            access_token_enc,
+            expires_at,
+            refreshed_at,
+            updated_at,
+          ] = args as [
+            SocialAccountRow["provider"],
+            string,
+            string,
+            string,
+            string | null,
+            string,
+            string,
+          ];
+          self.socialAccounts.set(provider, {
+            provider,
+            account_id,
+            account_name,
+            access_token_enc,
+            expires_at,
+            refreshed_at,
+            updated_at,
+          });
+          return { meta: { changes: 1 } };
+        }
+        if (sql.includes("DELETE FROM social_accounts")) {
+          const existed = self.socialAccounts.delete(String(args[0]));
+          return { meta: { changes: existed ? 1 : 0 } };
+        }
+        if (sql.includes("INSERT INTO publish_jobs")) {
+          const [id, render_job_id, provider, created_at, updated_at] = args as [
+            string,
+            string,
+            PublishJobRow["provider"],
+            string,
+            string,
+          ];
+          self.publishJobs.set(id, {
+            id,
+            render_job_id,
+            provider,
+            status: "queued",
+            remote_post_ids_json: null,
+            remote_post_urls_json: null,
+            error_message: null,
+            created_at,
+            updated_at,
+          });
+          return { meta: { changes: 1 } };
+        }
+        if (sql.includes("UPDATE publish_jobs SET status = 'publishing'")) {
+          const [updated_at, id] = args as [string, string];
+          const pj = self.publishJobs.get(id);
+          if (pj && pj.status === "queued") {
+            pj.status = "publishing";
+            pj.updated_at = updated_at;
+            return { meta: { changes: 1 } };
+          }
+          return { meta: { changes: 0 } };
+        }
+        if (sql.includes("UPDATE publish_jobs") && sql.includes("remote_post_ids_json")) {
+          const [status, idsJson, urlsJson, errorMessage, updated_at, id] = args as [
+            PublishJobRow["status"],
+            string | null,
+            string | null,
+            string | null,
+            string,
+            string,
+          ];
+          const pj = self.publishJobs.get(id);
+          if (!pj) return { meta: { changes: 0 } };
+          pj.status = status;
+          if (idsJson !== null) pj.remote_post_ids_json = idsJson;
+          if (urlsJson !== null) pj.remote_post_urls_json = urlsJson;
+          pj.error_message = errorMessage;
+          pj.updated_at = updated_at;
+          return { meta: { changes: 1 } };
+        }
+        if (sql.includes("UPDATE publish_jobs") && sql.includes("status IN ('queued', 'publishing')")) {
+          const [now, cutoff] = args as [string, string];
+          let changes = 0;
+          for (const pj of self.publishJobs.values()) {
+            if ((pj.status === "queued" || pj.status === "publishing") && pj.updated_at < cutoff) {
+              pj.status = "failed";
+              pj.error_message = "Timeout: publish job melewati batas 15 menit";
+              pj.updated_at = now;
+              changes += 1;
+            }
+          }
+          return { meta: { changes } };
         }
         return { meta: { changes: 0 } };
       },
@@ -830,5 +1068,299 @@ describe("worker HTTP routes & wake-first Render flow", () => {
 
     expect(sentMessages.some((m) => m.includes("25-12-2026 10:24:04 WITA"))).toBe(true);
     expect(sentMessages.some((m) => m.includes("2026-12-25T02:24:04.000Z"))).toBe(false);
+  });
+
+  it("encrypts/decrypts tokens with AES-256-GCM and signs/verifies R2 media URLs with Range support", async () => {
+    const key = "super-secret-encryption-key-32bytes";
+    const enc = await encryptSecret("EAAG-token-rahasia", key);
+    expect(enc.startsWith("v1:")).toBe(true);
+    expect(enc).not.toContain("EAAG-token-rahasia");
+    expect(await decryptSecret(enc, key)).toBe("EAAG-token-rahasia");
+
+    const signed = await signMediaUrl({
+      workerOrigin: "https://example.workers.dev",
+      secret: key,
+      jobId: "11111111-1111-1111-1111-111111111111",
+      filename: "video_1.mp4",
+      ttlSeconds: 300,
+      nowUnixSeconds: 1_700_000_000,
+    });
+    const parsed = new URL(signed);
+    const okCheck = await verifyMediaSignature({
+      secret: key,
+      jobId: "11111111-1111-1111-1111-111111111111",
+      filename: "video_1.mp4",
+      expParam: parsed.searchParams.get("exp"),
+      sigParam: parsed.searchParams.get("sig"),
+      nowUnixSeconds: 1_700_000_100,
+    });
+    expect(okCheck.ok).toBe(true);
+
+    const expiredCheck = await verifyMediaSignature({
+      secret: key,
+      jobId: "11111111-1111-1111-1111-111111111111",
+      filename: "video_1.mp4",
+      expParam: parsed.searchParams.get("exp"),
+      sigParam: parsed.searchParams.get("sig"),
+      nowUnixSeconds: 1_700_000_500,
+    });
+    expect(expiredCheck.ok).toBe(false);
+
+    // End-to-end R2 PUT -> signed GET + Range
+    const db = new InMemoryD1Mock();
+    const r2 = new InMemoryR2Mock();
+    const env = createTestEnv(db, {
+      MEDIA_BUCKET: r2 as unknown as R2Bucket,
+      TOKEN_ENCRYPTION_KEY: key,
+    });
+    const { ctx } = createMockCtx();
+    const jobId = "11111111-1111-1111-1111-111111111111";
+
+    const putRes = await worker.fetch(
+      new Request(`https://example.workers.dev/internal/media/${jobId}/video_1.mp4`, {
+        method: "PUT",
+        headers: {
+          "X-Callback-Secret": env.WORKER_CALLBACK_SECRET,
+          "Content-Type": "video/mp4",
+        },
+        body: "0123456789abcdef",
+      }),
+      env,
+      ctx,
+    );
+    expect(putRes.status).toBe(200);
+
+    const liveSignedUrl = await signMediaUrl({
+      workerOrigin: "https://example.workers.dev",
+      secret: key,
+      jobId,
+      filename: "video_1.mp4",
+      ttlSeconds: 3600,
+    });
+
+    const rangeRes = await worker.fetch(
+      new Request(liveSignedUrl, {
+        method: "GET",
+        headers: { Range: "bytes=2-5" },
+      }),
+      env,
+      ctx,
+    );
+    expect(rangeRes.status).toBe(206);
+    expect(rangeRes.headers.get("Content-Range")).toBe("bytes 2-5/16");
+    expect(await rangeRes.text()).toBe("2345");
+  });
+
+  it("handles Meta & Threads OAuth, Publish All flow, exact link report format, and R2 cleanup", async () => {
+    const db = new InMemoryD1Mock();
+    const r2 = new InMemoryR2Mock();
+    const env = createTestEnv(db, {
+      MEDIA_BUCKET: r2 as unknown as R2Bucket,
+      TOKEN_ENCRYPTION_KEY: "test-enc-key-meta-32",
+      META_APP_ID: "meta-app-1",
+      META_APP_SECRET: "meta-secret-1",
+      THREADS_APP_ID: "threads-app-1",
+      THREADS_APP_SECRET: "threads-secret-1",
+    });
+
+    const tgCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+    const renderPublishes: string[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("api.telegram.org")) {
+          const method = url.split("/").pop() ?? "";
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          tgCalls.push({ method, body });
+          return Response.json({ ok: true, result: { message_id: 800 + tgCalls.length } });
+        }
+        if (url.includes("graph.facebook.com") && url.includes("oauth/access_token")) {
+          if (url.includes("fb_exchange_token")) {
+            return Response.json({ access_token: "long-user-token-ig", expires_in: 5184000 });
+          }
+          return Response.json({ access_token: "short-user-token" });
+        }
+        if (url.includes("graph.facebook.com") && url.includes("/me/accounts")) {
+          return Response.json({
+            data: [
+              {
+                id: "page_99",
+                name: "Posting Misi Page",
+                access_token: "perm-page-token-fb",
+                instagram_business_account: { id: "ig_88", username: "postingmisi_ig" },
+              },
+            ],
+          });
+        }
+        if (url === "https://graph.threads.net/oauth/access_token") {
+          return Response.json({ access_token: "short-threads-token", user_id: "th_77" });
+        }
+        if (url.startsWith("https://graph.threads.net/access_token")) {
+          return Response.json({ access_token: "long-threads-token", expires_in: 5184000 });
+        }
+        if (url.startsWith("https://graph.threads.net/v1.0/me")) {
+          return Response.json({ id: "th_77", username: "postingmisi_th" });
+        }
+        if (url.endsWith("/publish")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { publish_job_id: string };
+          renderPublishes.push(body.publish_job_id);
+          return Response.json({ ok: true, queue_position: 0 }, { status: 202 });
+        }
+        return new Response(`unexpected ${url}`, { status: 404 });
+      }),
+    );
+
+    // 1. /connect -> creates 2 OAuth states (meta + threads)
+    await sendWebhook(env, {
+      update_id: 600,
+      message: {
+        message_id: 300,
+        from: { id: 1257385840 },
+        chat: { id: 1257385840 },
+        text: "/connect",
+      },
+    });
+    expect(db.oauthStates.size).toBe(2);
+    const metaState = [...db.oauthStates.values()].find((s) => s.provider === "meta")!;
+    const threadsState = [...db.oauthStates.values()].find((s) => s.provider === "threads")!;
+
+    // 2. Simulate Meta & Threads OAuth callbacks
+    const { ctx } = createMockCtx();
+    const metaCb = await worker.fetch(
+      new Request(
+        `https://example.workers.dev/oauth/meta/callback?code=c_meta&state=${metaState.state}`,
+      ),
+      env,
+      ctx,
+    );
+    expect(metaCb.status).toBe(200);
+
+    const threadsCb = await worker.fetch(
+      new Request(
+        `https://example.workers.dev/oauth/threads/callback?code=c_th&state=${threadsState.state}`,
+      ),
+      env,
+      ctx,
+    );
+    expect(threadsCb.status).toBe(200);
+    expect(db.socialAccounts.size).toBe(3);
+
+    // 3. Stage R2 media + completed render job
+    const renderJobId = "22222222-2222-2222-2222-222222222222";
+    await r2.put(`jobs/${renderJobId}/foto_1.jpg`, "img1", {
+      httpMetadata: { contentType: "image/jpeg" },
+    });
+    await r2.put(`jobs/${renderJobId}/video_1.mp4`, "vid1", {
+      httpMetadata: { contentType: "video/mp4" },
+    });
+    db.jobs.set(renderJobId, {
+      id: renderJobId,
+      user_id: "1257385840",
+      chat_id: "1257385840",
+      status_message_id: 301,
+      drive_url: "https://drive.google.com/drive/folders/abc",
+      hashtag: "#PostingMisi",
+      status: "completed",
+      files_json: null,
+      media_manifest_json: JSON.stringify({
+        photos: [
+          { name: "foto_1.jpg", r2_key: `jobs/${renderJobId}/foto_1.jpg`, content_type: "image/jpeg" },
+        ],
+        videos: [
+          { name: "video_1.mp4", r2_key: `jobs/${renderJobId}/video_1.mp4`, content_type: "video/mp4" },
+        ],
+      }),
+      report_message_id: null,
+      elapsed_seconds: 40,
+      error_message: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    });
+
+    // 4. User clicks Publish All button
+    await sendWebhook(env, {
+      update_id: 601,
+      callback_query: {
+        id: "cb-pub-all",
+        from: { id: 1257385840 },
+        message: { message_id: 302, chat: { id: 1257385840 } },
+        data: `${CALLBACK_PUBLISH_PREFIX}${renderJobId}:all`,
+      },
+    });
+    expect(renderPublishes.length).toBe(3);
+
+    // 5. Render claims each publish job & reports back permalinks
+    const mockUrls: Record<string, string> = {
+      facebook_page: "https://www.facebook.com/page_99/posts/1001",
+      instagram: "https://www.instagram.com/reel/IGReel01/",
+      threads: "https://www.threads.net/@postingmisi_th/post/THPost01",
+    };
+
+    for (const pubId of renderPublishes) {
+      const claim1 = await worker.fetch(
+        new Request(`https://example.workers.dev/internal/publish-jobs/${pubId}`, {
+          method: "GET",
+          headers: { "X-Callback-Secret": env.WORKER_CALLBACK_SECRET },
+        }),
+        env,
+        ctx,
+      );
+      expect(claim1.status).toBe(200);
+      const claimJson = (await claim1.json()) as { provider: string; access_token: string };
+
+      // 2nd claim must return 409
+      const claim2 = await worker.fetch(
+        new Request(`https://example.workers.dev/internal/publish-jobs/${pubId}`, {
+          method: "GET",
+          headers: { "X-Callback-Secret": env.WORKER_CALLBACK_SECRET },
+        }),
+        env,
+        ctx,
+      );
+      expect(claim2.status).toBe(409);
+
+      if (claimJson.provider === "facebook_page") {
+        expect(claimJson.access_token).toBe("perm-page-token-fb");
+      } else if (claimJson.provider === "instagram") {
+        expect(claimJson.access_token).toBe("long-user-token-ig");
+      } else {
+        expect(claimJson.access_token).toBe("long-threads-token");
+      }
+
+      const cbRes = await worker.fetch(
+        new Request("https://example.workers.dev/internal/publish-callback", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Callback-Secret": env.WORKER_CALLBACK_SECRET,
+          },
+          body: JSON.stringify({
+            publish_job_id: pubId,
+            status: "published",
+            remote_post_ids: [`id_${claimJson.provider}`],
+            remote_post_urls: [mockUrls[claimJson.provider]],
+          }),
+        }),
+        env,
+        ctx,
+      );
+      expect(cbRes.status).toBe(200);
+    }
+
+    // 6. Verify exact report format & automatic R2 cleanup after all 3 published
+    const expectedReport = [
+      "Instagram : https://www.instagram.com/reel/IGReel01/",
+      "Tiktok : ",
+      "Threads : https://www.threads.net/@postingmisi_th/post/THPost01",
+      "Facebook : https://www.facebook.com/page_99/posts/1001",
+    ].join("\n");
+
+    expect(formatPublishLinksReport([...db.publishJobs.values()])).toBe(expectedReport);
+    expect(
+      tgCalls.some((c) => c.body.text === expectedReport),
+    ).toBe(true);
+    expect(r2.objects.size).toBe(0);
   });
 });

@@ -3,14 +3,28 @@ import {
   clearUserSession,
   countActiveJobs,
   createJob,
+  createPublishJob,
+  deleteSocialAccount,
   expireStaleJobs,
+  expireStalePublishJobs,
+  getJobById,
   getLatestJob,
+  getSocialAccount,
   getUserSession,
+  listPublishJobsForRenderJob,
+  listSocialAccounts,
   promoteWakingSessionToAskDrive,
   resetActiveJobs,
+  setJobReportMessageId,
   updateJobResult,
+  updatePublishJobResult,
   upsertUserSession,
 } from "./db.ts";
+import {
+  createMetaOAuthLink,
+  createThreadsOAuthLink,
+  ensureFreshThreadsToken,
+} from "./oauth.ts";
 import {
   escapeHtml,
   extractDriveUrlAndOptionalHashtag,
@@ -19,11 +33,19 @@ import {
   hasDriveUrl,
   validateHashtag,
 } from "./parser.ts";
-import { listRenderAudioFiles, pingRenderHealth, triggerRenderJob } from "./renderer.ts";
+import {
+  listRenderAudioFiles,
+  pingRenderHealth,
+  triggerPublishJob,
+  triggerRenderJob,
+} from "./renderer.ts";
 import {
   ASK_DRIVE_READY_HTML,
   CALLBACK_CANCEL_FLOW,
   CALLBACK_CHECK_WAKE,
+  CALLBACK_DISCONNECT_PREFIX,
+  CALLBACK_PUBLISH_PREFIX,
+  CALLBACK_REFRESH_THREADS,
   CALLBACK_RESET_ACTIVE_JOBS,
   CALLBACK_START_FLOW,
   CANCEL_BUTTON_MARKUP,
@@ -38,7 +60,13 @@ import {
   sendTelegramMessage,
 } from "./telegram.ts";
 import type {
+  InlineKeyboardButton,
+  InlineKeyboardMarkup,
   JobFileMeta,
+  JobRow,
+  MediaManifest,
+  PublishJobRow,
+  SocialProvider,
   TelegramCallbackQuery,
   TelegramUpdate,
   UserSessionRow,
@@ -60,6 +88,98 @@ export function formatWitaTimestamp(isoString: string): string {
     `${pad(wita.getUTCDate())}-${pad(wita.getUTCMonth() + 1)}-${wita.getUTCFullYear()} ` +
     `${pad(wita.getUTCHours())}:${pad(wita.getUTCMinutes())}:${pad(wita.getUTCSeconds())} WITA`
   );
+}
+
+const PROVIDER_LABELS: Record<SocialProvider, string> = {
+  facebook_page: "📘 Facebook Page",
+  instagram: "📸 Instagram",
+  threads: "🧵 Threads",
+};
+
+const ALL_META_PROVIDERS: SocialProvider[] = ["facebook_page", "instagram", "threads"];
+
+function isSocialProvider(value: string): value is SocialProvider {
+  return value === "facebook_page" || value === "instagram" || value === "threads";
+}
+
+function parseUrlsJson(raw: string | null): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+  } catch {
+    return [];
+  }
+}
+
+export function formatPublishLinksReport(publishJobs: PublishJobRow[]): string {
+  const latestByProvider = new Map<SocialProvider, string[]>();
+  for (const job of publishJobs) {
+    if (job.status !== "published") continue;
+    const urls = parseUrlsJson(job.remote_post_urls_json);
+    if (urls.length > 0) {
+      latestByProvider.set(job.provider, urls);
+    }
+  }
+
+  const formatSlot = (provider: SocialProvider): string => {
+    const urls = latestByProvider.get(provider);
+    if (!urls || urls.length === 0) return "";
+    return urls.join("\n");
+  };
+
+  const ig = formatSlot("instagram");
+  const th = formatSlot("threads");
+  const fb = formatSlot("facebook_page");
+
+  return [
+    `Instagram : ${ig}`,
+    "Tiktok : ",
+    `Threads : ${th}`,
+    `Facebook : ${fb}`,
+  ].join("\n");
+}
+
+export async function sendOrUpdatePublishLinksReport(
+  env: WorkerEnv,
+  renderJob: JobRow,
+): Promise<void> {
+  const publishJobs = await listPublishJobsForRenderJob(env.DB, renderJob.id);
+  const hasAnyPublished = publishJobs.some(
+    (j) => j.status === "published" && parseUrlsJson(j.remote_post_urls_json).length > 0,
+  );
+  if (!hasAnyPublished) {
+    return;
+  }
+
+  const reportText = formatPublishLinksReport(publishJobs);
+  if (renderJob.report_message_id) {
+    const edited = await safeEditTelegramMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      renderJob.chat_id,
+      renderJob.report_message_id,
+      reportText,
+      undefined,
+      undefined,
+      true,
+    );
+    if (edited) {
+      return;
+    }
+  }
+
+  const msgId = await sendTelegramMessage(
+    env.TELEGRAM_BOT_TOKEN,
+    renderJob.chat_id,
+    reportText,
+    undefined,
+    undefined,
+    true,
+  );
+  if (msgId) {
+    await setJobReportMessageId(env.DB, renderJob.id, msgId);
+  }
 }
 
 function extractCommand(text: string): string | null {
@@ -496,6 +616,334 @@ async function handleResetActiveJobsCallback(
   );
 }
 
+async function handleConnectCommand(
+  env: WorkerEnv,
+  workerOrigin: string,
+  userId: string,
+  chatId: string,
+): Promise<void> {
+  const rows: InlineKeyboardButton[][] = [];
+  const notes: string[] = [];
+
+  if (env.META_APP_ID?.trim()) {
+    const metaUrl = await createMetaOAuthLink(env, workerOrigin, userId, chatId);
+    rows.push([{ text: "📘+📸 Hubungkan Facebook Page & Instagram", url: metaUrl }]);
+  } else {
+    notes.push("⚠️ <code>META_APP_ID</code> belum diatur di secret Cloudflare Worker.");
+  }
+
+  if (env.THREADS_APP_ID?.trim()) {
+    const threadsUrl = await createThreadsOAuthLink(env, workerOrigin, userId, chatId);
+    rows.push([{ text: "🧵 Hubungkan Threads", url: threadsUrl }]);
+  } else {
+    notes.push("⚠️ <code>THREADS_APP_ID</code> belum diatur di secret Cloudflare Worker.");
+  }
+
+  if (rows.length === 0) {
+    await sendTelegramMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      "⚙️ <b>Koneksi Meta belum dikonfigurasi.</b>\n\n" +
+        `${notes.join("\n")}\n\n` +
+        "Atur secret <code>META_APP_ID</code>, <code>META_APP_SECRET</code>, <code>THREADS_APP_ID</code>, <code>THREADS_APP_SECRET</code>, dan <code>TOKEN_ENCRYPTION_KEY</code> di Cloudflare Worker terlebih dahulu.",
+      "HTML",
+    );
+    return;
+  }
+
+  const noteBlock = notes.length > 0 ? `\n\n${notes.join("\n")}` : "";
+  const markup: InlineKeyboardMarkup = { inline_keyboard: rows };
+  await sendTelegramMessage(
+    env.TELEGRAM_BOT_TOKEN,
+    chatId,
+    "🔗 <b>Hubungkan Akun Media Sosial (OAuth Resmi)</b>\n\n" +
+      "Pilih tombol di bawah untuk login &amp; memberi izin (link berlaku 10 menit):\n" +
+      "• <b>Facebook Page + Instagram</b>: cukup 1x login (pastikan IG bertipe Business/Creator dan tertaut ke FB Page).\n" +
+      "• <b>Threads</b>: login terpisah (pastikan akun sudah menerima undangan <i>Threads Testers</i> bila App di mode Development)." +
+      noteBlock,
+    "HTML",
+    markup,
+  );
+}
+
+async function buildAccountsStatusView(
+  env: WorkerEnv,
+): Promise<{ text: string; markup?: InlineKeyboardMarkup }> {
+  const accounts = await listSocialAccounts(env.DB);
+  const byProvider = new Map(accounts.map((acc) => [acc.provider, acc]));
+
+  const lines: string[] = [];
+  const disconnectRow: InlineKeyboardButton[] = [];
+  let hasThreads = false;
+
+  for (const provider of ALL_META_PROVIDERS) {
+    const acc = byProvider.get(provider);
+    if (!acc) {
+      lines.push(`${PROVIDER_LABELS[provider]}: ⚪ Belum terhubung`);
+      continue;
+    }
+
+    let expiryInfo = "Permanen";
+    if (acc.expires_at) {
+      const expMs = Date.parse(acc.expires_at);
+      if (Number.isFinite(expMs)) {
+        const daysLeft = Math.floor((expMs - Date.now()) / (24 * 60 * 60 * 1000));
+        expiryInfo =
+          daysLeft < 0
+            ? "🔴 Kedaluwarsa — jalankan /connect ulang"
+            : `aktif (~${daysLeft} hari lagi, s/d ${formatWitaTimestamp(acc.expires_at)})`;
+      }
+    }
+
+    lines.push(
+      `${PROVIDER_LABELS[provider]}: 🟢 <b>${escapeHtml(acc.account_name)}</b>\n` +
+        `   └ Token: ${expiryInfo}`,
+    );
+
+    const shortLabel =
+      provider === "facebook_page" ? "Putus FB" : provider === "instagram" ? "Putus IG" : "Putus Threads";
+    disconnectRow.push({
+      text: `🔌 ${shortLabel}`,
+      callback_data: `${CALLBACK_DISCONNECT_PREFIX}${provider}`,
+    });
+    if (provider === "threads") {
+      hasThreads = true;
+    }
+  }
+
+  const keyboard: InlineKeyboardButton[][] = [];
+  if (hasThreads) {
+    keyboard.push([{ text: "🔄 Refresh Token Threads", callback_data: CALLBACK_REFRESH_THREADS }]);
+  }
+  if (disconnectRow.length > 0) {
+    keyboard.push(disconnectRow);
+  }
+
+  const text =
+    "🔐 <b>Status Koneksi Akun Meta</b>\n\n" +
+    `${lines.join("\n")}\n\n` +
+    "<i>Gunakan /connect untuk menghubungkan atau memperbarui otorisasi akun.</i>";
+
+  return {
+    text,
+    markup: keyboard.length > 0 ? { inline_keyboard: keyboard } : undefined,
+  };
+}
+
+async function handleAccountsCommand(env: WorkerEnv, chatId: string): Promise<void> {
+  const view = await buildAccountsStatusView(env);
+  await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, view.text, "HTML", view.markup);
+}
+
+async function handleDisconnectCallback(
+  env: WorkerEnv,
+  callbackQuery: TelegramCallbackQuery,
+  rawProvider: string,
+): Promise<void> {
+  if (!isSocialProvider(rawProvider)) {
+    await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, callbackQuery.id, "Platform tidak valid.");
+    return;
+  }
+  const chatId = String(callbackQuery.message?.chat.id ?? callbackQuery.from.id);
+  const removed = await deleteSocialAccount(env.DB, rawProvider);
+  await answerCallbackQuery(
+    env.TELEGRAM_BOT_TOKEN,
+    callbackQuery.id,
+    removed ? `✅ ${PROVIDER_LABELS[rawProvider]} diputuskan.` : "Akun memang belum terhubung.",
+  );
+  const view = await buildAccountsStatusView(env);
+  await editOrSendHtml(
+    env.TELEGRAM_BOT_TOKEN,
+    chatId,
+    callbackQuery.message?.message_id ?? null,
+    view.text,
+    view.markup,
+  );
+}
+
+async function handleRefreshThreadsCallback(
+  env: WorkerEnv,
+  callbackQuery: TelegramCallbackQuery,
+): Promise<void> {
+  const chatId = String(callbackQuery.message?.chat.id ?? callbackQuery.from.id);
+  const threadsAcc = await getSocialAccount(env.DB, "threads");
+  if (!threadsAcc) {
+    await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, callbackQuery.id, "Akun Threads belum terhubung.");
+    return;
+  }
+
+  try {
+    await ensureFreshThreadsToken(env, threadsAcc, true);
+    await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, callbackQuery.id, "✅ Token Threads diperbarui!");
+    const view = await buildAccountsStatusView(env);
+    await editOrSendHtml(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      callbackQuery.message?.message_id ?? null,
+      view.text,
+      view.markup,
+    );
+  } catch (error) {
+    const errMsg = error instanceof Error ? error.message : String(error);
+    await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, callbackQuery.id, "❌ Gagal refresh token Threads.");
+    await sendTelegramMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      `❌ <b>Gagal refresh token Threads:</b>\n<code>${escapeHtml(errMsg.slice(0, 400))}</code>\n\nSilakan jalankan /connect untuk login ulang.`,
+      "HTML",
+    );
+  }
+}
+
+async function handlePublishCallback(
+  env: WorkerEnv,
+  callbackQuery: TelegramCallbackQuery,
+  payloadStr: string,
+): Promise<void> {
+  const chatId = String(callbackQuery.message?.chat.id ?? callbackQuery.from.id);
+  const sepIdx = payloadStr.indexOf(":");
+  if (sepIdx <= 0) {
+    await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, callbackQuery.id, "Data publish tidak valid.");
+    return;
+  }
+
+  const renderJobId = payloadStr.slice(0, sepIdx);
+  const targetRaw = payloadStr.slice(sepIdx + 1);
+  const requestedProviders: SocialProvider[] =
+    targetRaw === "all"
+      ? [...ALL_META_PROVIDERS]
+      : isSocialProvider(targetRaw)
+        ? [targetRaw]
+        : [];
+
+  if (requestedProviders.length === 0) {
+    await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, callbackQuery.id, "Target platform tidak dikenal.");
+    return;
+  }
+
+  const renderJob = await getJobById(env.DB, renderJobId);
+  if (!renderJob || renderJob.status !== "completed") {
+    await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, callbackQuery.id, "Job tidak ditemukan / belum selesai.");
+    return;
+  }
+
+  let manifest: MediaManifest | null = null;
+  if (renderJob.media_manifest_json) {
+    try {
+      manifest = JSON.parse(renderJob.media_manifest_json) as MediaManifest;
+    } catch {
+      manifest = null;
+    }
+  }
+
+  if (!manifest || (manifest.photos.length === 0 && manifest.videos.length === 0)) {
+    await answerCallbackQuery(
+      env.TELEGRAM_BOT_TOKEN,
+      callbackQuery.id,
+      "⚠️ Media R2 tidak tersedia untuk job ini.",
+    );
+    await sendTelegramMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      "⚠️ <b>File media R2 tidak ditemukan untuk job ini</b> (mungkin R2 belum aktif saat render atau sudah kedaluwarsa 24 jam).\n" +
+        "Silakan generate ulang dengan tombol <b>🚀 Start</b>.",
+      "HTML",
+      START_BUTTON_MARKUP,
+    );
+    return;
+  }
+
+  await expireStalePublishJobs(env.DB, STALE_JOB_MINUTES);
+  const [connectedAccounts, existingPublishJobs] = await Promise.all([
+    listSocialAccounts(env.DB),
+    listPublishJobsForRenderJob(env.DB, renderJobId),
+  ]);
+  const accountByProvider = new Map(connectedAccounts.map((a) => [a.provider, a]));
+
+  const toDispatch: SocialProvider[] = [];
+  const skippedNotes: string[] = [];
+
+  for (const provider of requestedProviders) {
+    if (!accountByProvider.has(provider)) {
+      skippedNotes.push(`• ${PROVIDER_LABELS[provider]}: belum terhubung (jalankan /connect)`);
+      continue;
+    }
+    const alreadyPublished = existingPublishJobs.some(
+      (pj) => pj.provider === provider && pj.status === "published",
+    );
+    if (alreadyPublished) {
+      skippedNotes.push(`• ${PROVIDER_LABELS[provider]}: sudah pernah dipublish`);
+      continue;
+    }
+    const alreadyActive = existingPublishJobs.some(
+      (pj) => pj.provider === provider && (pj.status === "queued" || pj.status === "publishing"),
+    );
+    if (alreadyActive) {
+      skippedNotes.push(`• ${PROVIDER_LABELS[provider]}: sedang dalam proses publish`);
+      continue;
+    }
+    toDispatch.push(provider);
+  }
+
+  if (toDispatch.length === 0) {
+    await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, callbackQuery.id, "Tidak ada target baru untuk dipublish.");
+    await sendTelegramMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      `ℹ️ <b>Tidak ada platform yang perlu dipublish:</b>\n${skippedNotes.join("\n")}`,
+      "HTML",
+    );
+    return;
+  }
+
+  await answerCallbackQuery(
+    env.TELEGRAM_BOT_TOKEN,
+    callbackQuery.id,
+    `📤 Memulai publish ke ${toDispatch.length} platform...`,
+  );
+
+  const dispatchedLabels: string[] = [];
+  const failedDispatches: string[] = [];
+
+  for (const provider of toDispatch) {
+    const publishJobId = crypto.randomUUID();
+    await createPublishJob(env.DB, {
+      id: publishJobId,
+      renderJobId,
+      provider,
+    });
+
+    const dispatchRes = await triggerPublishJob(env, publishJobId);
+    if (dispatchRes.status === "accepted") {
+      dispatchedLabels.push(`• ${PROVIDER_LABELS[provider]}: ⚙️ sedang diproses`);
+    } else if (dispatchRes.status === "cold_start_pending") {
+      dispatchedLabels.push(
+        `• ${PROVIDER_LABELS[provider]}: ⏳ mesin render sedang dibangunkan (otomatis jalan setelah bangun)`,
+      );
+    } else {
+      await updatePublishJobResult(env.DB, {
+        publishJobId,
+        status: "failed",
+        errorMessage: dispatchRes.message.slice(0, 500),
+      });
+      failedDispatches.push(`• ${PROVIDER_LABELS[provider]}: ❌ ${escapeHtml(dispatchRes.message.slice(0, 200))}`);
+    }
+  }
+
+  const sections: string[] = [];
+  if (dispatchedLabels.length > 0) {
+    sections.push(`📤 <b>Memproses publish ke Meta:</b>\n${dispatchedLabels.join("\n")}`);
+  }
+  if (skippedNotes.length > 0) {
+    sections.push(`ℹ️ <b>Dilewati:</b>\n${skippedNotes.join("\n")}`);
+  }
+  if (failedDispatches.length > 0) {
+    sections.push(`❌ <b>Gagal kirim ke mesin render:</b>\n${failedDispatches.join("\n")}`);
+  }
+
+  await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, sections.join("\n\n"), "HTML");
+}
+
 async function handleCallbackQuery(
   callbackQuery: TelegramCallbackQuery,
   env: WorkerEnv,
@@ -526,11 +974,27 @@ async function handleCallbackQuery(
     await handleResetActiveJobsCallback(env, callbackQuery);
     return;
   }
+  if (data === CALLBACK_REFRESH_THREADS) {
+    await handleRefreshThreadsCallback(env, callbackQuery);
+    return;
+  }
+  if (data.startsWith(CALLBACK_DISCONNECT_PREFIX)) {
+    await handleDisconnectCallback(env, callbackQuery, data.slice(CALLBACK_DISCONNECT_PREFIX.length));
+    return;
+  }
+  if (data.startsWith(CALLBACK_PUBLISH_PREFIX)) {
+    await handlePublishCallback(env, callbackQuery, data.slice(CALLBACK_PUBLISH_PREFIX.length));
+    return;
+  }
 
   await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, callbackQuery.id);
 }
 
-export async function handleTelegramUpdate(update: TelegramUpdate, env: WorkerEnv): Promise<void> {
+export async function handleTelegramUpdate(
+  update: TelegramUpdate,
+  env: WorkerEnv,
+  workerOrigin = "https://posting-misi-bot.raqhib-ataillah.workers.dev",
+): Promise<void> {
   if (update.callback_query) {
     await handleCallbackQuery(update.callback_query, env);
     return;
@@ -592,6 +1056,16 @@ export async function handleTelegramUpdate(update: TelegramUpdate, env: WorkerEn
 
   if (command === "status") {
     await handleStatusCommand(env, chatId);
+    return;
+  }
+
+  if (command === "connect") {
+    await handleConnectCommand(env, workerOrigin, userId, chatId);
+    return;
+  }
+
+  if (command === "accounts") {
+    await handleAccountsCommand(env, chatId);
     return;
   }
 

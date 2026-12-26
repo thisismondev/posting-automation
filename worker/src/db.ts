@@ -1,4 +1,17 @@
-import type { JobFileMeta, JobRow, JobStatus, UserSessionRow, WizardState } from "./types.ts";
+import type {
+  JobFileMeta,
+  JobRow,
+  JobStatus,
+  MediaManifest,
+  OAuthProvider,
+  OAuthStateRow,
+  PublishJobRow,
+  PublishJobStatus,
+  SocialAccountRow,
+  SocialProvider,
+  UserSessionRow,
+  WizardState,
+} from "./types.ts";
 
 export async function getUserSession(
   db: D1Database,
@@ -119,7 +132,8 @@ export async function getJobById(db: D1Database, jobId: string): Promise<JobRow 
   return db
     .prepare(
       `SELECT id, user_id, chat_id, status_message_id, drive_url, hashtag,
-              status, files_json, elapsed_seconds, error_message, created_at, updated_at
+              status, files_json, elapsed_seconds, error_message,
+              media_manifest_json, report_message_id, created_at, updated_at
        FROM jobs WHERE id = ?`,
     )
     .bind(jobId)
@@ -187,17 +201,20 @@ export async function updateJobResult(
     jobId: string;
     status: Extract<JobStatus, "completed" | "failed">;
     files?: JobFileMeta[];
+    mediaManifest?: MediaManifest;
     elapsedSeconds?: number;
     errorMessage?: string;
   },
 ): Promise<boolean> {
   const now = new Date().toISOString();
   const filesJson = params.files ? JSON.stringify(params.files) : null;
+  const manifestJson = params.mediaManifest ? JSON.stringify(params.mediaManifest) : null;
   const res = await db
     .prepare(
       `UPDATE jobs
        SET status = ?,
            files_json = COALESCE(?, files_json),
+           media_manifest_json = COALESCE(?, media_manifest_json),
            elapsed_seconds = COALESCE(?, elapsed_seconds),
            error_message = ?,
            updated_at = ?
@@ -206,6 +223,7 @@ export async function updateJobResult(
     .bind(
       params.status,
       filesJson,
+      manifestJson,
       params.elapsedSeconds ?? null,
       params.errorMessage ?? null,
       now,
@@ -213,6 +231,17 @@ export async function updateJobResult(
     )
     .run();
   return (res.meta?.changes ?? 0) > 0;
+}
+
+export async function setJobReportMessageId(
+  db: D1Database,
+  jobId: string,
+  reportMessageId: number,
+): Promise<void> {
+  await db
+    .prepare("UPDATE jobs SET report_message_id = ? WHERE id = ?")
+    .bind(reportMessageId, jobId)
+    .run();
 }
 
 export async function countActiveJobs(db: D1Database): Promise<number> {
@@ -226,8 +255,253 @@ export async function getLatestJob(db: D1Database): Promise<JobRow | null> {
   return db
     .prepare(
       `SELECT id, user_id, chat_id, status_message_id, drive_url, hashtag,
-              status, files_json, elapsed_seconds, error_message, created_at, updated_at
+              status, files_json, elapsed_seconds, error_message,
+              media_manifest_json, report_message_id, created_at, updated_at
        FROM jobs ORDER BY created_at DESC LIMIT 1`,
     )
     .first<JobRow>();
+}
+
+export async function createOAuthState(
+  db: D1Database,
+  params: {
+    state: string;
+    provider: OAuthProvider;
+    userId: string;
+    chatId: string;
+    ttlSeconds?: number;
+  },
+): Promise<void> {
+  const expiresAt = new Date(Date.now() + (params.ttlSeconds ?? 600) * 1000).toISOString();
+  await db
+    .prepare(
+      `INSERT INTO oauth_states (state, provider, user_id, chat_id, expires_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    )
+    .bind(params.state, params.provider, params.userId, params.chatId, expiresAt)
+    .run();
+}
+
+export async function consumeOAuthState(
+  db: D1Database,
+  state: string,
+  expectedProvider: OAuthProvider,
+): Promise<OAuthStateRow | null> {
+  const row = await db
+    .prepare(
+      `SELECT state, provider, user_id, chat_id, expires_at
+       FROM oauth_states WHERE state = ?`,
+    )
+    .bind(state)
+    .first<OAuthStateRow>();
+  if (!row) {
+    return null;
+  }
+  await db.prepare("DELETE FROM oauth_states WHERE state = ?").bind(state).run();
+
+  if (row.provider !== expectedProvider) {
+    return null;
+  }
+  const expMs = Date.parse(row.expires_at);
+  if (!Number.isFinite(expMs) || expMs < Date.now()) {
+    return null;
+  }
+  return row;
+}
+
+export async function upsertSocialAccount(
+  db: D1Database,
+  params: {
+    provider: SocialProvider;
+    accountId: string;
+    accountName: string;
+    accessTokenEnc: string;
+    expiresAt: string | null;
+  },
+): Promise<void> {
+  const now = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO social_accounts (
+         provider, account_id, account_name, access_token_enc, expires_at, refreshed_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(provider) DO UPDATE SET
+         account_id = excluded.account_id,
+         account_name = excluded.account_name,
+         access_token_enc = excluded.access_token_enc,
+         expires_at = excluded.expires_at,
+         refreshed_at = excluded.refreshed_at,
+         updated_at = excluded.updated_at`,
+    )
+    .bind(
+      params.provider,
+      params.accountId,
+      params.accountName,
+      params.accessTokenEnc,
+      params.expiresAt,
+      now,
+      now,
+    )
+    .run();
+}
+
+export async function getSocialAccount(
+  db: D1Database,
+  provider: SocialProvider,
+): Promise<SocialAccountRow | null> {
+  return db
+    .prepare(
+      `SELECT provider, account_id, account_name, access_token_enc, expires_at, refreshed_at, updated_at
+       FROM social_accounts WHERE provider = ?`,
+    )
+    .bind(provider)
+    .first<SocialAccountRow>();
+}
+
+export async function listSocialAccounts(db: D1Database): Promise<SocialAccountRow[]> {
+  const res = await db
+    .prepare(
+      `SELECT provider, account_id, account_name, access_token_enc, expires_at, refreshed_at, updated_at
+       FROM social_accounts ORDER BY provider ASC`,
+    )
+    .all<SocialAccountRow>();
+  return res.results ?? [];
+}
+
+export async function deleteSocialAccount(
+  db: D1Database,
+  provider: SocialProvider,
+): Promise<boolean> {
+  const res = await db
+    .prepare("DELETE FROM social_accounts WHERE provider = ?")
+    .bind(provider)
+    .run();
+  return (res.meta?.changes ?? 0) > 0;
+}
+
+export async function createPublishJob(
+  db: D1Database,
+  params: {
+    id: string;
+    renderJobId: string;
+    provider: SocialProvider;
+  },
+): Promise<void> {
+  const now = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO publish_jobs (
+         id, render_job_id, provider, status, remote_post_ids_json, remote_post_urls_json,
+         error_message, created_at, updated_at
+       ) VALUES (?, ?, ?, 'queued', NULL, NULL, NULL, ?, ?)`,
+    )
+    .bind(params.id, params.renderJobId, params.provider, now, now)
+    .run();
+}
+
+export async function getPublishJobById(
+  db: D1Database,
+  publishJobId: string,
+): Promise<PublishJobRow | null> {
+  return db
+    .prepare(
+      `SELECT id, render_job_id, provider, status, remote_post_ids_json, remote_post_urls_json,
+              error_message, created_at, updated_at
+       FROM publish_jobs WHERE id = ?`,
+    )
+    .bind(publishJobId)
+    .first<PublishJobRow>();
+}
+
+export async function markPublishJobPublishing(
+  db: D1Database,
+  publishJobId: string,
+): Promise<boolean> {
+  const now = new Date().toISOString();
+  const res = await db
+    .prepare(
+      "UPDATE publish_jobs SET status = 'publishing', updated_at = ? WHERE id = ? AND status = 'queued'",
+    )
+    .bind(now, publishJobId)
+    .run();
+  return (res.meta?.changes ?? 0) > 0;
+}
+
+export async function updatePublishJobResult(
+  db: D1Database,
+  params: {
+    publishJobId: string;
+    status: Extract<PublishJobStatus, "published" | "failed">;
+    remotePostIds?: string[];
+    remotePostUrls?: string[];
+    errorMessage?: string;
+  },
+): Promise<boolean> {
+  const now = new Date().toISOString();
+  const idsJson = params.remotePostIds ? JSON.stringify(params.remotePostIds) : null;
+  const urlsJson = params.remotePostUrls ? JSON.stringify(params.remotePostUrls) : null;
+  const res = await db
+    .prepare(
+      `UPDATE publish_jobs
+       SET status = ?,
+           remote_post_ids_json = COALESCE(?, remote_post_ids_json),
+           remote_post_urls_json = COALESCE(?, remote_post_urls_json),
+           error_message = ?,
+           updated_at = ?
+       WHERE id = ?`,
+    )
+    .bind(
+      params.status,
+      idsJson,
+      urlsJson,
+      params.errorMessage ?? null,
+      now,
+      params.publishJobId,
+    )
+    .run();
+  return (res.meta?.changes ?? 0) > 0;
+}
+
+export async function listPublishJobsForRenderJob(
+  db: D1Database,
+  renderJobId: string,
+): Promise<PublishJobRow[]> {
+  const res = await db
+    .prepare(
+      `SELECT id, render_job_id, provider, status, remote_post_ids_json, remote_post_urls_json,
+              error_message, created_at, updated_at
+       FROM publish_jobs WHERE render_job_id = ? ORDER BY created_at ASC`,
+    )
+    .bind(renderJobId)
+    .all<PublishJobRow>();
+  return res.results ?? [];
+}
+
+export async function listQueuedPublishJobs(db: D1Database, limit = 10): Promise<string[]> {
+  const res = await db
+    .prepare(
+      `SELECT id FROM publish_jobs
+       WHERE status = 'queued'
+       ORDER BY created_at ASC
+       LIMIT ?`,
+    )
+    .bind(limit)
+    .all<{ id: string }>();
+  return (res.results ?? []).map((row) => row.id);
+}
+
+export async function expireStalePublishJobs(db: D1Database, maxAgeMinutes = 15): Promise<number> {
+  const now = new Date().toISOString();
+  const cutoffIso = new Date(Date.now() - maxAgeMinutes * 60 * 1000).toISOString();
+  const res = await db
+    .prepare(
+      `UPDATE publish_jobs
+       SET status = 'failed',
+           error_message = 'Timeout: publish job melewati batas 15 menit',
+           updated_at = ?
+       WHERE status IN ('queued', 'publishing') AND updated_at < ?`,
+    )
+    .bind(now, cutoffIso)
+    .run();
+  return res.meta?.changes ?? 0;
 }

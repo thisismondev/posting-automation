@@ -57,19 +57,23 @@ Posting Misi/
 │   ├── job_runner.py            # [Prod] Eksekusi job cloud, upload bertahap ke Telegram & callback
 │   ├── pipeline.py              # [Prod: check_prerequisites | Dev: generate_assets & CLI]
 │   ├── telegram_bot.py          # [Dev/Lokal] Telegram Bot lokal mode polling
-│   └── publishers/              # [Placeholder] Ruang ekspansi auto-post medsos (belum aktif)
+│   └── publishers/            # [Prod] Auto-publish Meta (FB Page, IG Reels, Threads Video)
 └── worker/
-    ├── cloudflare.config.ts     # [Prod] Konfigurasi Cloudflare Worker, D1 binding, & secrets
+    ├── cloudflare.config.ts     # [Prod] Konfigurasi Cloudflare Worker, D1 + R2 binding & secrets
     ├── package.json             # [Prod & Dev] Script build, typecheck, test (Vitest), dev, deploy
     ├── migrations/
     │   ├── 0001_init.sql        # [Prod] Skema tabel user_sessions & jobs (D1)
-    │   └── 0002_wake_flow.sql   # [Prod] Kolom wake_message_id untuk flow wake-first
+    │   ├── 0002_wake_flow.sql   # [Prod] Kolom wake_message_id untuk flow wake-first
+    │   └── 0003_meta_publishing.sql # [Prod] Tabel oauth_states, social_accounts, publish_jobs & R2 manifest
     ├── scripts/
     │   └── register-webhook.mjs # [Ops] Cek /health, set Telegram Webhook & menu perintah /
     ├── src/
-    │   ├── index.ts             # [Prod] Router HTTP Worker (/health, /telegram/webhook, /internal/*)
-    │   ├── handler.ts           # [Prod] Flow tombol Start, wake Render, wizard 2 langkah, /status WITA
-    │   ├── renderer.ts          # [Prod] HTTP client Worker -> Render (/health, /render, /audio)
+    │   ├── index.ts             # [Prod] Router HTTP Worker (/health, /telegram/webhook, /oauth/*, /media/*, /internal/*)
+    │   ├── handler.ts           # [Prod] Flow Start, /connect, /accounts, /status WITA, tombol Publish & rekap link
+    │   ├── oauth.ts             # [Prod] OAuth 2.0 Meta (FB Page + IG) & Threads + auto-refresh token
+    │   ├── crypto.ts            # [Prod] Enkripsi AES-256-GCM token D1 & HMAC-signed R2 media URL
+    │   ├── media.ts             # [Prod] Staging R2 (/internal/media/*) & streaming Range (/media/*)
+    │   ├── renderer.ts          # [Prod] HTTP client Worker -> Render (/health, /render, /publish, /audio)
     │   ├── db.ts                # [Prod] Query D1, klaim atomik, auto-expire job > 15 menit
     │   ├── telegram.ts          # [Prod] Klien Telegram Bot API & inline keyboard markup
     │   ├── auth.ts              # [Prod] Constant-time secret check (SHA-256) & whitelist user
@@ -90,6 +94,8 @@ Posting Misi/
 | Perintah | Fungsi |
 | :--- | :--- |
 | `/start` | Tampilkan layar awal & tombol **`🚀 Start`** |
+| `/connect` | Hubungkan akun **Facebook Page + Instagram** & **Threads** via OAuth 2.0 |
+| `/accounts` | Cek status koneksi akun Meta, masa berlaku token, refresh Threads, atau putus akun |
 | `/status` | Cek status mesin render, job terakhir (timestamp **WITA**), serta tombol **`🧹 Reset Job Macet`** jika ada job tersangkut |
 | `/audio` | Lihat daftar file `.mp3` yang tersedia di mesin render |
 | `/id` | Cek Telegram User ID Anda (untuk diisi ke `ALLOWED_USER_IDS`) |
@@ -119,6 +125,10 @@ Secrets yang wajib diset di Cloudflare Worker:
 - `TELEGRAM_WEBHOOK_SECRET` — Secret token verifikasi header webhook Telegram
 - `WORKER_CALLBACK_SECRET` — Secret komunikasi internal Worker ↔ Render
 - `ALLOWED_USER_IDS` — *(Opsional, disarankan)* Daftar Telegram User ID dipisah koma
+- `TOKEN_ENCRYPTION_KEY` — Kunci acak (min. 32 karakter) untuk enkripsi AES-256-GCM token medsos di D1
+- `META_APP_ID` & `META_APP_SECRET` — Kredensial Meta App untuk OAuth Facebook Page + Instagram
+- `THREADS_APP_ID` & `THREADS_APP_SECRET` — Kredensial Use Case Threads API untuk OAuth Threads
+- R2 Binding `MEDIA_BUCKET` — Bucket `posting-misi-media` (dengan Lifecycle Rule hapus otomatis 1 hari)
 
 ---
 

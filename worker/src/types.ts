@@ -1,10 +1,21 @@
+export type SocialProvider = "facebook_page" | "instagram" | "threads";
+export type OAuthProvider = "meta" | "threads";
+export type PublishJobStatus = "queued" | "publishing" | "published" | "failed";
+
 export interface WorkerEnv {
   DB: D1Database;
+  MEDIA_BUCKET?: R2Bucket;
   RENDER_SERVICE_URL: string;
   TELEGRAM_BOT_TOKEN: string;
   TELEGRAM_WEBHOOK_SECRET: string;
   ALLOWED_USER_IDS?: string;
   WORKER_CALLBACK_SECRET: string;
+  TOKEN_ENCRYPTION_KEY?: string;
+  META_APP_ID?: string;
+  META_APP_SECRET?: string;
+  META_GRAPH_VERSION?: string;
+  THREADS_APP_ID?: string;
+  THREADS_APP_SECRET?: string;
 }
 
 export type WizardState = "WAKING_RENDER" | "ASK_DRIVE_URL" | "ASK_HASHTAG";
@@ -25,6 +36,18 @@ export interface JobFileMeta {
   size: string;
 }
 
+export interface MediaManifestItem {
+  name: string;
+  r2_key: string;
+  content_type: string;
+  size_bytes?: number;
+}
+
+export interface MediaManifest {
+  photos: MediaManifestItem[];
+  videos: MediaManifestItem[];
+}
+
 export interface JobRow {
   id: string;
   user_id: string;
@@ -36,13 +59,46 @@ export interface JobRow {
   files_json: string | null;
   elapsed_seconds: number | null;
   error_message: string | null;
+  media_manifest_json?: string | null;
+  report_message_id?: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OAuthStateRow {
+  state: string;
+  provider: OAuthProvider;
+  user_id: string;
+  chat_id: string;
+  expires_at: string;
+}
+
+export interface SocialAccountRow {
+  provider: SocialProvider;
+  account_id: string;
+  account_name: string;
+  access_token_enc: string;
+  expires_at: string | null;
+  refreshed_at: string;
+  updated_at: string;
+}
+
+export interface PublishJobRow {
+  id: string;
+  render_job_id: string;
+  provider: SocialProvider;
+  status: PublishJobStatus;
+  remote_post_ids_json: string | null;
+  remote_post_urls_json: string | null;
+  error_message: string | null;
   created_at: string;
   updated_at: string;
 }
 
 export interface InlineKeyboardButton {
   text: string;
-  callback_data: string;
+  callback_data?: string;
+  url?: string;
 }
 
 export interface InlineKeyboardMarkup {
@@ -85,6 +141,15 @@ export interface JobCallbackPayload {
   status: "completed" | "failed";
   elapsed_seconds?: number;
   files?: JobFileMeta[];
+  media_manifest?: MediaManifest;
   error_message?: string;
   telegram_notified?: boolean;
+}
+
+export interface PublishJobCallbackPayload {
+  publish_job_id: string;
+  status: "published" | "failed";
+  remote_post_ids?: string[];
+  remote_post_urls?: string[];
+  error_message?: string;
 }

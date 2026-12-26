@@ -72,6 +72,8 @@ const setCmdResp = await fetch(`https://api.telegram.org/bot${botToken}/setMyCom
   body: JSON.stringify({
     commands: [
       { command: "start", description: "Tampilkan tombol Start untuk buat konten" },
+      { command: "connect", description: "Hubungkan akun Facebook Page, Instagram & Threads" },
+      { command: "accounts", description: "Cek status koneksi & token akun medsos" },
       { command: "status", description: "Cek status render & riwayat terakhir" },
       { command: "audio", description: "Lihat daftar musik MP3 yang tersedia" },
       { command: "id", description: "Cek Telegram User ID Anda" },

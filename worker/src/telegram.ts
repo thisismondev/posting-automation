@@ -6,6 +6,23 @@ export const CALLBACK_START_FLOW = "start_render_flow";
 export const CALLBACK_CHECK_WAKE = "check_render_wake";
 export const CALLBACK_CANCEL_FLOW = "cancel_flow";
 export const CALLBACK_RESET_ACTIVE_JOBS = "reset_active_jobs";
+export const CALLBACK_PUBLISH_PREFIX = "pub:";
+export const CALLBACK_DISCONNECT_PREFIX = "disc:";
+export const CALLBACK_REFRESH_THREADS = "refresh_threads";
+
+export function buildPublishMarkup(jobId: string): InlineKeyboardMarkup {
+  return {
+    inline_keyboard: [
+      [{ text: "📤 Publish Semua (FB + IG + Threads)", callback_data: `${CALLBACK_PUBLISH_PREFIX}${jobId}:all` }],
+      [
+        { text: "📘 FB Page", callback_data: `${CALLBACK_PUBLISH_PREFIX}${jobId}:facebook_page` },
+        { text: "📸 Instagram", callback_data: `${CALLBACK_PUBLISH_PREFIX}${jobId}:instagram` },
+        { text: "🧵 Threads", callback_data: `${CALLBACK_PUBLISH_PREFIX}${jobId}:threads` },
+      ],
+      [{ text: "🚀 Start Lagi", callback_data: CALLBACK_START_FLOW }],
+    ],
+  };
+}
 
 export const START_BUTTON_MARKUP: InlineKeyboardMarkup = {
   inline_keyboard: [[{ text: "🚀 Start", callback_data: CALLBACK_START_FLOW }]],
@@ -48,6 +65,8 @@ export const HELP_TEXT =
   "3. Kirim <b>hashtag</b> → foto, video 9:16, dan hashtag langsung dikirim ke sini\n\n" +
   "<b>Menu Perintah:</b>\n" +
   "• /start — Tampilkan tombol Start\n" +
+  "• /connect — Hubungkan akun Facebook Page, Instagram &amp; Threads\n" +
+  "• /accounts — Cek status koneksi &amp; token akun medsos\n" +
   "• /status — Cek status render &amp; riwayat job terakhir\n" +
   "• /audio — Lihat daftar musik MP3 di mesin render\n" +
   "• /id — Cek Telegram User ID Anda\n" +
@@ -91,6 +110,7 @@ export async function sendTelegramMessage(
   text: string,
   parseMode?: "HTML",
   replyMarkup?: InlineKeyboardMarkup,
+  disableWebPagePreview = false,
 ): Promise<number | null> {
   const payload: Record<string, unknown> = {
     chat_id: chatId,
@@ -101,6 +121,9 @@ export async function sendTelegramMessage(
   }
   if (replyMarkup) {
     payload.reply_markup = replyMarkup;
+  }
+  if (disableWebPagePreview) {
+    payload.disable_web_page_preview = true;
   }
   const result = await callTelegramApi<{ message_id?: number }>(token, "sendMessage", payload);
   return typeof result?.message_id === "number" ? result.message_id : null;
@@ -113,6 +136,7 @@ export async function safeEditTelegramMessage(
   text: string,
   parseMode?: "HTML",
   replyMarkup?: InlineKeyboardMarkup,
+  disableWebPagePreview = false,
 ): Promise<boolean> {
   if (!messageId) {
     return false;
@@ -127,6 +151,9 @@ export async function safeEditTelegramMessage(
   }
   if (replyMarkup) {
     payload.reply_markup = replyMarkup;
+  }
+  if (disableWebPagePreview) {
+    payload.disable_web_page_preview = true;
   }
   try {
     await callTelegramApi(token, "editMessageText", payload);

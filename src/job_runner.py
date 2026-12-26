@@ -44,6 +44,83 @@ START_AGAIN_MARKUP: dict[str, Any] = {
 }
 
 
+def build_publish_reply_markup(job_id: str) -> dict[str, Any]:
+    """Tombol konfirmasi Publish ke Meta di bawah ringkasan hasil render."""
+    return {
+        "inline_keyboard": [
+            [{"text": "📤 Publish Semua (FB + IG + Threads)", "callback_data": f"pub:{job_id}:all"}],
+            [
+                {"text": "📘 FB Page", "callback_data": f"pub:{job_id}:facebook_page"},
+                {"text": "📸 Instagram", "callback_data": f"pub:{job_id}:instagram"},
+                {"text": "🧵 Threads", "callback_data": f"pub:{job_id}:threads"},
+            ],
+            [{"text": "🚀 Start Lagi", "callback_data": "start_render_flow"}],
+        ],
+    }
+
+
+def _infer_content_type(file_path: Path) -> str:
+    suffix = file_path.suffix.lower()
+    if suffix == ".mp4":
+        return "video/mp4"
+    if suffix == ".png":
+        return "image/png"
+    return "image/jpeg"
+
+
+def upload_media_to_worker_r2(
+    worker_base_url: str,
+    callback_secret: str,
+    job_id: str,
+    file_path: Path,
+) -> dict[str, Any] | None:
+    """Unggah file media sementara ke Worker -> Cloudflare R2 (non-fatal bila R2 belum aktif)."""
+    content_type = _infer_content_type(file_path)
+    url = f"{worker_base_url.rstrip('/')}/internal/media/{job_id}/{file_path.name}"
+
+    for attempt in range(1, UPLOAD_MAX_ATTEMPTS + 1):
+        try:
+            raw_bytes = file_path.read_bytes()
+            with httpx.Client(timeout=httpx.Timeout(120.0, connect=30.0)) as client:
+                resp = client.put(
+                    url,
+                    headers={
+                        "X-Callback-Secret": callback_secret,
+                        "Content-Type": content_type,
+                    },
+                    content=raw_bytes,
+                )
+            if resp.status_code == 503:
+                print(
+                    f"[job_runner] Info: R2 belum dikonfigurasi di Worker, lewati staging {file_path.name}.",
+                    flush=True,
+                )
+                return None
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("ok") and data.get("r2_key"):
+                return {
+                    "name": file_path.name,
+                    "r2_key": str(data["r2_key"]),
+                    "content_type": str(data.get("content_type") or content_type),
+                    "size_bytes": int(data.get("size_bytes") or len(raw_bytes)),
+                }
+        except Exception as exc:
+            if attempt < UPLOAD_MAX_ATTEMPTS:
+                print(
+                    f"[job_runner] Retry {attempt}/{UPLOAD_MAX_ATTEMPTS - 1} staging R2 {file_path.name}: {exc}",
+                    flush=True,
+                )
+                time.sleep(1.5 * attempt)
+            else:
+                print(
+                    f"[job_runner] Peringatan: gagal staging R2 untuk {file_path.name}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+    return None
+
+
 class JobAlreadyClaimedError(Exception):
     """Job sudah diklaim oleh worker lain (HTTP 409)."""
 
@@ -327,6 +404,8 @@ def run_job_by_id(
 
         start_time = time.perf_counter()
         files_meta: list[dict[str, str]] = []
+        staged_photos: list[dict[str, Any]] = []
+        staged_videos: list[dict[str, Any]] = []
 
         def update_status(text: str) -> None:
             print(f"[job_runner] {text}", flush=True)
@@ -351,6 +430,14 @@ def run_job_by_id(
                     photo_path,
                     caption=f"Foto {idx}/{total_photos} ({photo_path.name})",
                 )
+                staged_photo = upload_media_to_worker_r2(
+                    worker_base_url,
+                    callback_secret,
+                    job.job_id,
+                    photo_path,
+                )
+                if staged_photo is not None:
+                    staged_photos.append(staged_photo)
                 files_meta.append({"name": photo_path.name, "size": photo_size})
 
             # 3. Render & kirim video satu per satu (progressive delivery + hemat disk/RAM)
@@ -378,6 +465,14 @@ def run_job_by_id(
                     caption=f"Video {idx}/{total_videos} ({video_path.name})",
                     thumbnail_path=thumb_path,
                 )
+                staged_video = upload_media_to_worker_r2(
+                    worker_base_url,
+                    callback_secret,
+                    job.job_id,
+                    video_path,
+                )
+                if staged_video is not None:
+                    staged_videos.append(staged_video)
 
                 # Bersihkan file video & thumbnail segera setelah terkirim
                 for temp_file in (video_path, thumb_path):
@@ -399,19 +494,29 @@ def run_job_by_id(
             elapsed = time.perf_counter() - start_time
             finished_at = format_timestamp()
             file_lines = "\n".join(f"• {item['name']} ({item['size']})" for item in files_meta)
+            has_staged_media = bool(staged_photos or staged_videos)
+            footer_hint = (
+                "<i>Cek preview di atas, lalu tekan tombol Publish untuk tayang ke Meta atau Start Lagi.</i>"
+                if has_staged_media
+                else "<i>Tekan tombol di bawah untuk membuat konten berikutnya.</i>"
+            )
             summary_text = (
                 f"✅ <b>Selesai!</b>\n"
                 f"Waktu generate: <b>{format_duration(elapsed)}</b> "
                 f"(selesai {finished_at})\n\n"
                 f"<b>File terkirim:</b>\n"
                 f"{html.escape(file_lines)}\n\n"
-                f"<i>Tekan tombol di bawah untuk membuat konten berikutnya.</i>"
+                f"{footer_hint}"
             )
             tg.send_message(
                 job.chat_id,
                 summary_text,
                 parse_mode="HTML",
-                reply_markup=START_AGAIN_MARKUP,
+                reply_markup=(
+                    build_publish_reply_markup(job.job_id)
+                    if has_staged_media
+                    else START_AGAIN_MARKUP
+                ),
             )
             tg.safe_edit_message(
                 job.chat_id,
@@ -419,16 +524,23 @@ def run_job_by_id(
                 "✅ Proses generate & pengiriman selesai.",
             )
 
+        callback_payload: dict[str, Any] = {
+            "job_id": job.job_id,
+            "status": "completed",
+            "elapsed_seconds": round(elapsed, 2),
+            "files": files_meta,
+            "telegram_notified": True,
+        }
+        if staged_photos or staged_videos:
+            callback_payload["media_manifest"] = {
+                "photos": staged_photos,
+                "videos": staged_videos,
+            }
+
         post_job_callback(
             worker_base_url,
             callback_secret,
-            {
-                "job_id": job.job_id,
-                "status": "completed",
-                "elapsed_seconds": round(elapsed, 2),
-                "files": files_meta,
-                "telegram_notified": True,
-            },
+            callback_payload,
         )
         print(f"[job_runner] Job {job.job_id} selesai dengan sukses.", flush=True)
         return True

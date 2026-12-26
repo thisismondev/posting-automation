@@ -11,3 +11,4 @@ README.md
 main.py
 requirements-local.txt
 src/telegram_bot.py
+tests/

@@ -136,6 +136,60 @@ export async function triggerRenderJob(
   }
 }
 
+export async function triggerPublishJob(
+  env: WorkerEnv,
+  publishJobId: string,
+  timeoutMs = 24_000,
+): Promise<RenderDispatchResult> {
+  const baseUrl = resolveRenderBaseUrl(env);
+  if (!baseUrl) {
+    return {
+      status: "error",
+      message: "Secret RENDER_SERVICE_URL belum dikonfigurasi di Cloudflare Worker.",
+    };
+  }
+
+  try {
+    const response = await fetch(`${baseUrl}/publish`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Callback-Secret": env.WORKER_CALLBACK_SECRET,
+      },
+      body: JSON.stringify({ publish_job_id: publishJobId }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+
+    if (response.ok) {
+      let queuePosition = 0;
+      try {
+        const data = (await response.json()) as { queue_position?: unknown };
+        if (typeof data.queue_position === "number") {
+          queuePosition = data.queue_position;
+        }
+      } catch {
+        // abaikan jika body bukan JSON
+      }
+      return { status: "accepted", queuePosition };
+    }
+
+    const errText = (await response.text()).trim().slice(0, 300);
+    return {
+      status: "error",
+      message: `Render /publish gagal (${response.status}): ${errText || "unknown error"}`,
+    };
+  } catch (error) {
+    if (isTimeoutError(error)) {
+      return { status: "cold_start_pending" };
+    }
+    const errMsg = error instanceof Error ? error.message : String(error);
+    return {
+      status: "error",
+      message: `Gagal mengirim publish job ke Render: ${errMsg.slice(0, 250)}`,
+    };
+  }
+}
+
 export async function listRenderAudioFiles(
   env: WorkerEnv,
   timeoutMs = 10_000,
