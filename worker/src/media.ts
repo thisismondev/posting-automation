@@ -60,11 +60,21 @@ export async function handleInternalMediaPut(
     },
   });
 
+  const workerOrigin = new URL(request.url).origin;
+  const signedUrl = await signMediaUrl({
+    workerOrigin,
+    secret: getSigningSecret(env),
+    jobId,
+    filename,
+    ttlSeconds: 3600,
+  });
+
   return Response.json({
     ok: true,
     r2_key: key,
     content_type: contentType,
     size_bytes: putResult?.size ?? Number(request.headers.get("Content-Length") ?? 0),
+    signed_url: signedUrl,
   });
 }
 

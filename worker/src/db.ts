@@ -133,7 +133,8 @@ export async function getJobById(db: D1Database, jobId: string): Promise<JobRow 
     .prepare(
       `SELECT id, user_id, chat_id, status_message_id, drive_url, hashtag,
               status, files_json, elapsed_seconds, error_message,
-              media_manifest_json, report_message_id, created_at, updated_at
+              media_manifest_json, report_message_id, publish_status_message_id,
+              created_at, updated_at
        FROM jobs WHERE id = ?`,
     )
     .bind(jobId)
@@ -244,6 +245,17 @@ export async function setJobReportMessageId(
     .run();
 }
 
+export async function setJobPublishStatusMessageId(
+  db: D1Database,
+  jobId: string,
+  publishStatusMessageId: number,
+): Promise<void> {
+  await db
+    .prepare("UPDATE jobs SET publish_status_message_id = ? WHERE id = ?")
+    .bind(publishStatusMessageId, jobId)
+    .run();
+}
+
 export async function countActiveJobs(db: D1Database): Promise<number> {
   const row = await db
     .prepare("SELECT COUNT(*) AS cnt FROM jobs WHERE status IN ('queued', 'running')")
@@ -256,7 +268,8 @@ export async function getLatestJob(db: D1Database): Promise<JobRow | null> {
     .prepare(
       `SELECT id, user_id, chat_id, status_message_id, drive_url, hashtag,
               status, files_json, elapsed_seconds, error_message,
-              media_manifest_json, report_message_id, created_at, updated_at
+              media_manifest_json, report_message_id, publish_status_message_id,
+              created_at, updated_at
        FROM jobs ORDER BY created_at DESC LIMIT 1`,
     )
     .first<JobRow>();

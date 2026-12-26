@@ -15,6 +15,7 @@ import {
   listSocialAccounts,
   promoteWakingSessionToAskDrive,
   resetActiveJobs,
+  setJobPublishStatusMessageId,
   setJobReportMessageId,
   updateJobResult,
   updatePublishJobResult,
@@ -56,8 +57,11 @@ import {
   WAKE_WAIT_BUTTON_MARKUP,
   WELCOME_START_HTML,
   answerCallbackQuery,
+  buildCopyReportMarkup,
   safeEditTelegramMessage,
+  sendChatAction,
   sendTelegramMessage,
+  setMessageReaction,
 } from "./telegram.ts";
 import type {
   InlineKeyboardButton,
@@ -96,7 +100,24 @@ const PROVIDER_LABELS: Record<SocialProvider, string> = {
   threads: "🧵 Threads",
 };
 
+const PROVIDER_SHORT_LABELS: Record<SocialProvider, string> = {
+  facebook_page: "FB Page",
+  instagram: "Instagram",
+  threads: "Threads",
+};
+
 const ALL_META_PROVIDERS: SocialProvider[] = ["facebook_page", "instagram", "threads"];
+
+function formatInitialRenderStatusCard(step1Detail: string): string {
+  return (
+    "⚙️ <b>Memproses Konten...</b>  <code>(00:00)</code>\n\n" +
+    `⏳ <b>1. Menyiapkan Mesin Render</b> — ${escapeHtml(step1Detail)}\n` +
+    "○  <b>2. Google Drive</b> — Menunggu\n" +
+    "○  <b>3. Kirim Foto &amp; Staging</b> — Menunggu\n" +
+    "○  <b>4. Render &amp; Kirim Video</b> — Menunggu\n" +
+    "○  <b>5. Finalisasi</b> — Menunggu"
+  );
+}
 
 function isSocialProvider(value: string): value is SocialProvider {
   return value === "facebook_page" || value === "instagram" || value === "threads";
@@ -154,6 +175,7 @@ export async function sendOrUpdatePublishLinksReport(
   }
 
   const reportText = formatPublishLinksReport(publishJobs);
+  const reportMarkup = buildCopyReportMarkup(reportText);
   if (renderJob.report_message_id) {
     const edited = await safeEditTelegramMessage(
       env.TELEGRAM_BOT_TOKEN,
@@ -161,7 +183,7 @@ export async function sendOrUpdatePublishLinksReport(
       renderJob.report_message_id,
       reportText,
       undefined,
-      undefined,
+      reportMarkup,
       true,
     );
     if (edited) {
@@ -174,12 +196,168 @@ export async function sendOrUpdatePublishLinksReport(
     renderJob.chat_id,
     reportText,
     undefined,
-    undefined,
+    reportMarkup,
     true,
   );
   if (msgId) {
     await setJobReportMessageId(env.DB, renderJob.id, msgId);
   }
+}
+
+export function formatPublishStatusCard(
+  renderJobId: string,
+  publishJobs: PublishJobRow[],
+  extraNotes: string[] = [],
+  updatedAtIso = new Date().toISOString(),
+): { html: string; markup?: InlineKeyboardMarkup } {
+  const latestByProvider = new Map<SocialProvider, PublishJobRow>();
+  for (const pj of publishJobs) {
+    latestByProvider.set(pj.provider, pj);
+  }
+
+  let activeCount = 0;
+  let publishedCount = 0;
+  let failedCount = 0;
+  const statusLines: string[] = [];
+  const errorLines: string[] = [];
+  const failedProviders: SocialProvider[] = [];
+  const remainingProviders: SocialProvider[] = [];
+
+  for (const provider of ALL_META_PROVIDERS) {
+    const job = latestByProvider.get(provider);
+    const label = PROVIDER_LABELS[provider];
+    if (!job) {
+      statusLines.push(`⚪ <b>${label}</b> — Belum dipilih`);
+      remainingProviders.push(provider);
+      continue;
+    }
+
+    if (job.status === "queued") {
+      activeCount += 1;
+      statusLines.push(`⏳ <b>${label}</b> — Menunggu antrean mesin render...`);
+    } else if (job.status === "publishing") {
+      activeCount += 1;
+      statusLines.push(`⚙️ <b>${label}</b> — Sedang mengunggah &amp; memproses di server Meta...`);
+    } else if (job.status === "published") {
+      publishedCount += 1;
+      const urls = parseUrlsJson(job.remote_post_urls_json);
+      const linkPart =
+        urls.length > 0 ? ` (<a href="${escapeHtml(urls[0])}">Buka Post</a>)` : "";
+      statusLines.push(`✅ <b>${label}</b> — Terbit!${linkPart}`);
+    } else {
+      failedCount += 1;
+      failedProviders.push(provider);
+      statusLines.push(`❌ <b>${label}</b> — Gagal`);
+      const errDetail = (job.error_message ?? "Kesalahan tidak diketahui").slice(0, 350);
+      errorLines.push(`• ${PROVIDER_SHORT_LABELS[provider]}: ${errDetail}`);
+    }
+  }
+
+  const header =
+    activeCount > 0
+      ? "📤 <b>Status Publish ke Media Sosial</b>"
+      : failedCount > 0
+        ? "⚠️ <b>Status Publish (Ada yang Gagal)</b>"
+        : publishedCount > 0
+          ? "🎉 <b>Publish Selesai!</b>"
+          : "📤 <b>Status Publish ke Media Sosial</b>";
+
+  const sections: string[] = [
+    `${header}\n<i>Diperbarui: ${escapeHtml(formatWitaTimestamp(updatedAtIso))}</i>`,
+    statusLines.join("\n"),
+  ];
+
+  if (errorLines.length > 0) {
+    sections.push(
+      `<blockquote expandable><b>Detail Error:</b>\n${escapeHtml(errorLines.join("\n"))}</blockquote>`,
+    );
+  }
+
+  if (extraNotes.length > 0) {
+    sections.push(
+      `<blockquote expandable><b>Catatan Dilewati:</b>\n${escapeHtml(extraNotes.join("\n"))}</blockquote>`,
+    );
+  }
+
+  const keyboard: InlineKeyboardButton[][] = [];
+  if (failedProviders.length > 0) {
+    keyboard.push(
+      failedProviders.map((provider) => ({
+        text: `🔁 Coba Ulang ${PROVIDER_SHORT_LABELS[provider]}`,
+        callback_data: `${CALLBACK_PUBLISH_PREFIX}${renderJobId}:${provider}`,
+        style: "primary",
+      })),
+    );
+  }
+
+  if (activeCount === 0 && remainingProviders.length > 0) {
+    keyboard.push(
+      remainingProviders.map((provider) => ({
+        text: `📤 ${PROVIDER_SHORT_LABELS[provider]}`,
+        callback_data: `${CALLBACK_PUBLISH_PREFIX}${renderJobId}:${provider}`,
+      })),
+    );
+  }
+
+  if (activeCount === 0) {
+    keyboard.push([
+      { text: "🚀 Start Lagi", callback_data: CALLBACK_START_FLOW, style: "success" },
+    ]);
+  }
+
+  return {
+    html: sections.join("\n\n"),
+    markup: keyboard.length > 0 ? { inline_keyboard: keyboard } : undefined,
+  };
+}
+
+export async function syncPublishStatusCard(
+  env: WorkerEnv,
+  renderJob: JobRow,
+  extraNotes: string[] = [],
+): Promise<boolean> {
+  const publishJobs = await listPublishJobsForRenderJob(env.DB, renderJob.id);
+  const { html, markup } = formatPublishStatusCard(renderJob.id, publishJobs, extraNotes);
+
+  if (renderJob.publish_status_message_id) {
+    const edited = await safeEditTelegramMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      renderJob.chat_id,
+      renderJob.publish_status_message_id,
+      html,
+      "HTML",
+      markup,
+      true,
+    );
+    if (edited) {
+      return true;
+    }
+  }
+
+  try {
+    const msgId = await sendTelegramMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      renderJob.chat_id,
+      html,
+      "HTML",
+      markup,
+      true,
+    );
+    if (msgId) {
+      renderJob.publish_status_message_id = msgId;
+      await setJobPublishStatusMessageId(env.DB, renderJob.id, msgId);
+      return true;
+    }
+  } catch (error) {
+    console.error(
+      JSON.stringify({
+        message: "syncPublishStatusCard send failed",
+        render_job_id: renderJob.id,
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    );
+  }
+  return false;
 }
 
 function extractCommand(text: string): string | null {
@@ -225,7 +403,9 @@ async function promptForHashtag(
   chatId: string,
   driveUrl: string,
   replaced = false,
+  sourceMessageId?: number,
 ): Promise<void> {
+  await setMessageReaction(env.TELEGRAM_BOT_TOKEN, chatId, sourceMessageId, "👀");
   await upsertUserSession(env.DB, {
     userId,
     chatId,
@@ -251,6 +431,7 @@ async function enqueueRenderJob(
   chatId: string,
   driveUrl: string,
   hashtag: string,
+  sourceMessageId?: number,
 ): Promise<void> {
   await clearUserSession(env.DB, userId);
 
@@ -269,10 +450,14 @@ async function enqueueRenderJob(
     return;
   }
 
+  await setMessageReaction(env.TELEGRAM_BOT_TOKEN, chatId, sourceMessageId, "⚡");
+  await sendChatAction(env.TELEGRAM_BOT_TOKEN, chatId, "typing");
+
   const statusMessageId = await sendTelegramMessage(
     env.TELEGRAM_BOT_TOKEN,
     chatId,
-    "⏳ Mengirim permintaan ke mesin render...",
+    formatInitialRenderStatusCard("Mengirim permintaan ke mesin render..."),
+    "HTML",
   );
 
   const jobId = crypto.randomUUID();
@@ -295,11 +480,17 @@ async function enqueueRenderJob(
         queue_position: dispatchResult.queuePosition,
       }),
     );
-    const statusText =
+    const stepDetail =
       dispatchResult.queuePosition > 0
-        ? `⏳ Job masuk antrean mesin render (posisi #${dispatchResult.queuePosition}). Akan diproses otomatis...`
-        : "⚙️ Job diterima mesin render! Memulai proses generate...";
-    await safeEditTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, statusMessageId, statusText);
+        ? `Masuk antrean mesin render (posisi #${dispatchResult.queuePosition}), diproses otomatis...`
+        : "Job diterima mesin render! Memulai proses generate...";
+    await safeEditTelegramMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      statusMessageId,
+      formatInitialRenderStatusCard(stepDetail),
+      "HTML",
+    );
     return;
   }
 
@@ -314,8 +505,10 @@ async function enqueueRenderJob(
       env.TELEGRAM_BOT_TOKEN,
       chatId,
       statusMessageId,
-      "⏳ Mesin render sempat idle dan sedang dibangunkan ulang...\n" +
-        "Job sudah tersimpan dan akan otomatis diproses begitu mesin aktif.",
+      formatInitialRenderStatusCard(
+        "Mesin render sempat idle dan sedang dibangunkan ulang (otomatis jalan setelah aktif)...",
+      ),
+      "HTML",
     );
     return;
   }
@@ -336,7 +529,8 @@ async function enqueueRenderJob(
     env.TELEGRAM_BOT_TOKEN,
     chatId,
     statusMessageId,
-    `❌ <b>Gagal mengirim job ke mesin render:</b>\n<code>${escapeHtml(dispatchResult.message.slice(0, 500))}</code>`,
+    "❌ <b>Gagal mengirim job ke mesin render</b>\n\n" +
+      `<blockquote expandable><b>Detail Teknis:</b>\n${escapeHtml(dispatchResult.message.slice(0, 500))}</blockquote>`,
     START_AGAIN_BUTTON_MARKUP,
   );
 }
@@ -368,7 +562,7 @@ async function handleStatusCommand(env: WorkerEnv, chatId: string): Promise<void
         const parsed = JSON.parse(latest.files_json) as JobFileMeta[];
         if (Array.isArray(parsed) && parsed.length > 0) {
           const lines = parsed.map((f) => `• ${f.name} (${f.size})`).join("\n");
-          filesInfo = `\n<b>File hasil:</b>\n${escapeHtml(lines)}`;
+          filesInfo = `\n<blockquote expandable><b>File hasil (${parsed.length} file):</b>\n${escapeHtml(lines)}</blockquote>`;
         }
       } catch {
         // abaikan JSON rusak
@@ -381,13 +575,14 @@ async function handleStatusCommand(env: WorkerEnv, chatId: string): Promise<void
         : "";
 
     const errorLine = latest.error_message
-      ? `\n• Error: <code>${escapeHtml(latest.error_message.slice(0, 250))}</code>`
+      ? `\n<blockquote expandable><b>Detail Error:</b>\n${escapeHtml(latest.error_message.slice(0, 400))}</blockquote>`
       : "";
 
     latestSection =
       `<b>Job terakhir:</b>\n` +
-      `• Status: ${statusBadge}${durationLine}${errorLine}\n` +
+      `• Status: ${statusBadge}${durationLine}\n` +
       `• Diperbarui: <code>${escapeHtml(formatWitaTimestamp(latest.updated_at))}</code>` +
+      errorLine +
       filesInfo;
   }
 
@@ -439,11 +634,15 @@ async function handleAudioCommand(env: WorkerEnv, chatId: string): Promise<void>
   const lines = result.files
     .map((item, idx) => `${idx + 1}. ${item.name} (${formatBytes(item.size)})`)
     .join("\n");
+  const listBlock =
+    result.files.length > 5
+      ? `<blockquote expandable>${escapeHtml(lines)}</blockquote>`
+      : escapeHtml(lines);
 
   await sendTelegramMessage(
     env.TELEGRAM_BOT_TOKEN,
     chatId,
-    `🎵 <b>Daftar Audio MP3 (${result.files.length} file):</b>\n\n${escapeHtml(lines)}`,
+    `🎵 <b>Daftar Audio MP3 (${result.files.length} file):</b>\n\n${listBlock}`,
     "HTML",
     START_BUTTON_MARKUP,
   );
@@ -463,6 +662,7 @@ async function handleStartWakeFlow(
       env.TELEGRAM_BOT_TOKEN,
       callbackQuery.id,
       "⏳ Masih ada job yang sedang berjalan!",
+      true,
     );
     await sendTelegramMessage(
       env.TELEGRAM_BOT_TOKEN,
@@ -477,6 +677,7 @@ async function handleStartWakeFlow(
   }
 
   await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, callbackQuery.id, "Membangunkan mesin render...");
+  await sendChatAction(env.TELEGRAM_BOT_TOKEN, chatId, "typing");
 
   const wakeMsgId = await sendTelegramMessage(
     env.TELEGRAM_BOT_TOKEN,
@@ -705,6 +906,7 @@ async function buildAccountsStatusView(
     disconnectRow.push({
       text: `🔌 ${shortLabel}`,
       callback_data: `${CALLBACK_DISCONNECT_PREFIX}${provider}`,
+      style: "danger",
     });
     if (provider === "threads") {
       hasThreads = true;
@@ -713,7 +915,13 @@ async function buildAccountsStatusView(
 
   const keyboard: InlineKeyboardButton[][] = [];
   if (hasThreads) {
-    keyboard.push([{ text: "🔄 Refresh Token Threads", callback_data: CALLBACK_REFRESH_THREADS }]);
+    keyboard.push([
+      {
+        text: "🔄 Refresh Token Threads",
+        callback_data: CALLBACK_REFRESH_THREADS,
+        style: "primary",
+      },
+    ]);
   }
   if (disconnectRow.length > 0) {
     keyboard.push(disconnectRow);
@@ -840,7 +1048,8 @@ async function handlePublishCallback(
     await answerCallbackQuery(
       env.TELEGRAM_BOT_TOKEN,
       callbackQuery.id,
-      "⚠️ Media R2 tidak tersedia untuk job ini.",
+      "⚠️ Media R2 tidak tersedia atau sudah kedaluwarsa (24 jam).",
+      true,
     );
     await sendTelegramMessage(
       env.TELEGRAM_BOT_TOKEN,
@@ -886,7 +1095,12 @@ async function handlePublishCallback(
   }
 
   if (toDispatch.length === 0) {
-    await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, callbackQuery.id, "Tidak ada target baru untuk dipublish.");
+    await answerCallbackQuery(
+      env.TELEGRAM_BOT_TOKEN,
+      callbackQuery.id,
+      "Tidak ada target baru untuk dipublish.",
+      true,
+    );
     await sendTelegramMessage(
       env.TELEGRAM_BOT_TOKEN,
       chatId,
@@ -901,9 +1115,7 @@ async function handlePublishCallback(
     callbackQuery.id,
     `📤 Memulai publish ke ${toDispatch.length} platform...`,
   );
-
-  const dispatchedLabels: string[] = [];
-  const failedDispatches: string[] = [];
+  await sendChatAction(env.TELEGRAM_BOT_TOKEN, chatId, "typing");
 
   for (const provider of toDispatch) {
     const publishJobId = crypto.randomUUID();
@@ -914,34 +1126,16 @@ async function handlePublishCallback(
     });
 
     const dispatchRes = await triggerPublishJob(env, publishJobId);
-    if (dispatchRes.status === "accepted") {
-      dispatchedLabels.push(`• ${PROVIDER_LABELS[provider]}: ⚙️ sedang diproses`);
-    } else if (dispatchRes.status === "cold_start_pending") {
-      dispatchedLabels.push(
-        `• ${PROVIDER_LABELS[provider]}: ⏳ mesin render sedang dibangunkan (otomatis jalan setelah bangun)`,
-      );
-    } else {
+    if (dispatchRes.status === "error") {
       await updatePublishJobResult(env.DB, {
         publishJobId,
         status: "failed",
         errorMessage: dispatchRes.message.slice(0, 500),
       });
-      failedDispatches.push(`• ${PROVIDER_LABELS[provider]}: ❌ ${escapeHtml(dispatchRes.message.slice(0, 200))}`);
     }
   }
 
-  const sections: string[] = [];
-  if (dispatchedLabels.length > 0) {
-    sections.push(`📤 <b>Memproses publish ke Meta:</b>\n${dispatchedLabels.join("\n")}`);
-  }
-  if (skippedNotes.length > 0) {
-    sections.push(`ℹ️ <b>Dilewati:</b>\n${skippedNotes.join("\n")}`);
-  }
-  if (failedDispatches.length > 0) {
-    sections.push(`❌ <b>Gagal kirim ke mesin render:</b>\n${failedDispatches.join("\n")}`);
-  }
-
-  await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, sections.join("\n\n"), "HTML");
+  await syncPublishStatusCard(env, renderJob, skippedNotes);
 }
 
 async function handleCallbackQuery(
@@ -953,6 +1147,7 @@ async function handleCallbackQuery(
       env.TELEGRAM_BOT_TOKEN,
       callbackQuery.id,
       "⛔ Akun Anda tidak memiliki izin.",
+      true,
     );
     return;
   }
@@ -1143,9 +1338,9 @@ export async function handleTelegramUpdate(
     try {
       const { driveUrl, hashtag } = extractDriveUrlAndOptionalHashtag(text);
       if (hashtag) {
-        await enqueueRenderJob(env, userId, chatId, driveUrl, hashtag);
+        await enqueueRenderJob(env, userId, chatId, driveUrl, hashtag, message.message_id);
       } else {
-        await promptForHashtag(env, userId, chatId, driveUrl);
+        await promptForHashtag(env, userId, chatId, driveUrl, false, message.message_id);
       }
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error);
@@ -1165,9 +1360,9 @@ export async function handleTelegramUpdate(
       try {
         const { driveUrl, hashtag } = extractDriveUrlAndOptionalHashtag(text);
         if (hashtag) {
-          await enqueueRenderJob(env, userId, chatId, driveUrl, hashtag);
+          await enqueueRenderJob(env, userId, chatId, driveUrl, hashtag, message.message_id);
         } else {
-          await promptForHashtag(env, userId, chatId, driveUrl, true);
+          await promptForHashtag(env, userId, chatId, driveUrl, true, message.message_id);
         }
       } catch (error) {
         const errMsg = error instanceof Error ? error.message : String(error);
@@ -1209,6 +1404,13 @@ export async function handleTelegramUpdate(
       return;
     }
 
-    await enqueueRenderJob(env, userId, chatId, session.pending_drive_url, cleanHashtag);
+    await enqueueRenderJob(
+      env,
+      userId,
+      chatId,
+      session.pending_drive_url,
+      cleanHashtag,
+      message.message_id,
+    );
   }
 }

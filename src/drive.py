@@ -126,7 +126,7 @@ def download_and_select_photos(drive_url: str, output_dir: Path) -> list[Path]:
                 )
 
             dest = output_dir / dest_name
-            shutil.copy2(tmp_file, dest)
+            shutil.move(str(tmp_file), str(dest))
             copied_photos.append(dest)
 
     return copied_photos

@@ -61,6 +61,7 @@ export interface JobRow {
   error_message: string | null;
   media_manifest_json?: string | null;
   report_message_id?: number | null;
+  publish_status_message_id?: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -95,11 +96,21 @@ export interface PublishJobRow {
   updated_at: string;
 }
 
+export type InlineKeyboardButtonStyle = "primary" | "success" | "danger";
+
+export interface CopyTextButton {
+  text: string;
+}
+
 export interface InlineKeyboardButton {
   text: string;
   callback_data?: string;
   url?: string;
+  copy_text?: CopyTextButton;
+  style?: InlineKeyboardButtonStyle;
 }
+
+export type TelegramChatAction = "typing" | "upload_photo" | "upload_video" | "upload_document";
 
 export interface InlineKeyboardMarkup {
   inline_keyboard: InlineKeyboardButton[][];

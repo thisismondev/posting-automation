@@ -21,6 +21,21 @@ from src.publishers import fetch_pending_publish_job_ids, run_publish_job_by_id
 
 JOB_ID_PATTERN = re.compile(r"^[0-9a-fA-F-]{16,64}$")
 MAX_BODY_BYTES = 16 * 1024
+SHUTDOWN_WAIT_SECONDS = 20.0
+
+
+def _get_memory_rss_mb() -> float | None:
+    """Baca pemakaian RAM RSS proses di Linux (/proc/self/status) untuk pantau batas 512 MB Render."""
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return round(int(parts[1]) / 1024.0, 1)
+    except OSError:
+        return None
+    return None
 
 
 def _secret_matches(provided: str | None, expected: str) -> bool:
@@ -44,6 +59,8 @@ class RenderJobManager:
         self._tracked_keys: set[str] = set()
         self._current_task_key: str | None = None
         self._stop_event = threading.Event()
+        self._cancel_event = threading.Event()
+        self._shutting_down = False
         self._worker_thread = threading.Thread(
             target=self._worker_loop,
             name="render-worker",
@@ -51,9 +68,27 @@ class RenderJobManager:
         )
         self._worker_thread.start()
 
+    @property
+    def cancel_event(self) -> threading.Event:
+        return self._cancel_event
+
+    @property
+    def is_shutting_down(self) -> bool:
+        with self._lock:
+            return self._shutting_down
+
+    def begin_shutdown(self) -> None:
+        """Tandai server akan berhenti (SIGTERM) & beri sinyal cancel ke job aktif."""
+        with self._lock:
+            self._shutting_down = True
+        self._cancel_event.set()
+        self._stop_event.set()
+
     def _enqueue_task(self, kind: str, target_id: str) -> tuple[bool, int]:
         task_key = f"{kind}:{target_id}"
         with self._lock:
+            if self._shutting_down:
+                return False, -1
             if task_key in self._tracked_keys:
                 pos = self._queue.qsize()
                 return False, pos
@@ -75,12 +110,14 @@ class RenderJobManager:
             return {
                 "busy": self._current_task_key is not None,
                 "queue_size": self._queue.qsize(),
+                "shutting_down": self._shutting_down,
+                "memory_rss_mb": _get_memory_rss_mb(),
             }
 
-    def shutdown(self) -> None:
-        self._stop_event.set()
+    def shutdown(self, timeout: float = SHUTDOWN_WAIT_SECONDS) -> None:
+        self.begin_shutdown()
         self._queue.put(None)
-        self._worker_thread.join(timeout=5.0)
+        self._worker_thread.join(timeout=timeout)
 
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -147,6 +184,8 @@ def build_handler_class(
                         "service": "posting-misi-renderer",
                         "busy": st["busy"],
                         "queue_size": st["queue_size"],
+                        "shutting_down": st["shutting_down"],
+                        "memory_rss_mb": st["memory_rss_mb"],
                     },
                 )
                 return
@@ -172,6 +211,14 @@ def build_handler_class(
 
             if not self._is_authorized():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Unauthorized"})
+                return
+
+            if manager.is_shutting_down:
+                self.close_connection = True
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"ok": False, "error": "Renderer is shutting down"},
+                )
                 return
 
             try:
@@ -330,12 +377,15 @@ def main() -> int:
     port = int(port_raw) if port_raw.isdigit() else 10000
     host = "0.0.0.0"
 
+    cancel_holder: list[threading.Event] = []
+
     def executor(job_id: str) -> bool:
         return run_job_by_id(
             job_id=job_id,
             bot_token=bot_token,
             worker_base_url=worker_base_url,
             callback_secret=callback_secret,
+            cancel_event=cancel_holder[0] if cancel_holder else None,
         )
 
     def publish_executor(publish_job_id: str) -> bool:
@@ -352,9 +402,14 @@ def main() -> int:
         executor,
         publish_executor=publish_executor,
     )
+    cancel_holder.append(manager.cancel_event)
 
     def _handle_signal(_signum: int, _frame: Any) -> None:
-        print("[render_server] Menerima sinyal berhenti, menutup server...", flush=True)
+        print(
+            "[render_server] Menerima sinyal berhenti (SIGTERM), membatalkan job aktif & menutup server...",
+            flush=True,
+        )
+        manager.begin_shutdown()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     for sig in (signal.SIGTERM, signal.SIGINT):

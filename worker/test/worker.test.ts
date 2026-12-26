@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { isUserAuthorized, timingSafeSecretEqual } from "../src/auth.ts";
 import { decryptSecret, encryptSecret, signMediaUrl, verifyMediaSignature } from "../src/crypto.ts";
-import { formatPublishLinksReport, formatWitaTimestamp } from "../src/handler.ts";
+import {
+  formatPublishLinksReport,
+  formatPublishStatusCard,
+  formatWitaTimestamp,
+} from "../src/handler.ts";
 import worker from "../src/index.ts";
 import { extractDriveUrlAndOptionalHashtag, validateDriveUrl } from "../src/parser.ts";
 import {
@@ -10,6 +14,8 @@ import {
   CALLBACK_PUBLISH_PREFIX,
   CALLBACK_RESET_ACTIVE_JOBS,
   CALLBACK_START_FLOW,
+  buildCopyReportMarkup,
+  buildCopyTextButton,
 } from "../src/telegram.ts";
 import type {
   JobRow,
@@ -305,6 +311,15 @@ class InMemoryD1Mock {
           }
           return { meta: { changes: 0 } };
         }
+        if (sql.includes("UPDATE jobs SET publish_status_message_id = ?")) {
+          const [msgId, id] = args as [number, string];
+          const job = self.jobs.get(id);
+          if (job) {
+            job.publish_status_message_id = msgId;
+            return { meta: { changes: 1 } };
+          }
+          return { meta: { changes: 0 } };
+        }
         if (sql.includes("INSERT INTO oauth_states")) {
           const [state, provider, user_id, chat_id, expires_at] = args as [
             string,
@@ -590,7 +605,7 @@ describe("worker HTTP routes & wake-first Render flow", () => {
     expect(tgCalls[0].method).toBe("sendMessage");
     expect(String(tgCalls[0].body.text)).toContain("Start");
     expect(tgCalls[0].body.reply_markup).toEqual({
-      inline_keyboard: [[{ text: "🚀 Start", callback_data: CALLBACK_START_FLOW }]],
+      inline_keyboard: [[{ text: "🚀 Start", callback_data: CALLBACK_START_FLOW, style: "primary" }]],
     });
   });
 
@@ -1129,6 +1144,14 @@ describe("worker HTTP routes & wake-first Render flow", () => {
       ctx,
     );
     expect(putRes.status).toBe(200);
+    const putJson = (await putRes.json()) as { ok: boolean; signed_url?: string };
+    expect(putJson.ok).toBe(true);
+    expect(putJson.signed_url).toBeTypeOf("string");
+
+    // signed_url dari respons PUT dapat langsung diambil (digunakan Telegram URL delivery)
+    const directGet = await worker.fetch(new Request(putJson.signed_url!), env, ctx);
+    expect(directGet.status).toBe(200);
+    expect(await directGet.text()).toBe("0123456789abcdef");
 
     const liveSignedUrl = await signMediaUrl({
       workerOrigin: "https://example.workers.dev",
@@ -1227,7 +1250,7 @@ describe("worker HTTP routes & wake-first Render flow", () => {
     const threadsState = [...db.oauthStates.values()].find((s) => s.provider === "threads")!;
 
     // 2. Simulate Meta & Threads OAuth callbacks
-    const { ctx } = createMockCtx();
+    const { ctx, flush } = createMockCtx();
     const metaCb = await worker.fetch(
       new Request(
         `https://example.workers.dev/oauth/meta/callback?code=c_meta&state=${metaState.state}`,
@@ -1308,6 +1331,7 @@ describe("worker HTTP routes & wake-first Render flow", () => {
         ctx,
       );
       expect(claim1.status).toBe(200);
+      await flush();
       const claimJson = (await claim1.json()) as { provider: string; access_token: string };
 
       // 2nd claim must return 409
@@ -1349,7 +1373,7 @@ describe("worker HTTP routes & wake-first Render flow", () => {
       expect(cbRes.status).toBe(200);
     }
 
-    // 6. Verify exact report format & automatic R2 cleanup after all 3 published
+    // 6. Verify exact report format, copy_text button, link_preview_options, live publish status card & R2 cleanup
     const expectedReport = [
       "Instagram : https://www.instagram.com/reel/IGReel01/",
       "Tiktok : ",
@@ -1358,9 +1382,161 @@ describe("worker HTTP routes & wake-first Render flow", () => {
     ].join("\n");
 
     expect(formatPublishLinksReport([...db.publishJobs.values()])).toBe(expectedReport);
+    const reportCall = tgCalls.find((c) => c.body.text === expectedReport);
+    expect(reportCall).toBeDefined();
+    expect(reportCall?.body.link_preview_options).toEqual({ is_disabled: true });
+    expect(reportCall?.body.disable_web_page_preview).toBeUndefined();
+    expect(reportCall?.body.reply_markup).toEqual({
+      inline_keyboard: [[{ text: "📋 Salin Rekap Link", copy_text: { text: expectedReport } }]],
+    });
+
+    // Live publish status card created & updated through publishing -> published
+    expect(db.jobs.get(renderJobId)?.publish_status_message_id).toBeTypeOf("number");
     expect(
-      tgCalls.some((c) => c.body.text === expectedReport),
+      tgCalls.some(
+        (c) =>
+          c.method === "editMessageText" &&
+          String(c.body.text).includes("Sedang mengunggah &amp; memproses di server Meta"),
+      ),
+    ).toBe(true);
+    expect(
+      tgCalls.some(
+        (c) =>
+          c.method === "editMessageText" &&
+          String(c.body.text).includes("Publish Selesai!") &&
+          String(c.body.text).includes("Buka Post"),
+      ),
     ).toBe(true);
     expect(r2.objects.size).toBe(0);
+  });
+
+  it("supports Fase 1 UX: message reactions, show_alert, copy_text 256-char guard, and failed publish retry card", async () => {
+    // 1. CopyTextButton 256-char guard
+    expect(buildCopyTextButton("📋 Salin", "#Tag1")).toEqual({
+      text: "📋 Salin",
+      copy_text: { text: "#Tag1" },
+    });
+    expect(buildCopyTextButton("📋 Salin", "   ")).toBeNull();
+    expect(buildCopyTextButton("📋 Salin", "x".repeat(257))).toBeNull();
+    expect(buildCopyReportMarkup("a".repeat(257))).toBeUndefined();
+
+    // 2. Live Publish Status Card failure rendering + retry button
+    const card = formatPublishStatusCard("job-123", [
+      {
+        id: "p1",
+        render_job_id: "job-123",
+        provider: "facebook_page",
+        status: "published",
+        remote_post_ids_json: JSON.stringify(["fb_1"]),
+        remote_post_urls_json: JSON.stringify(["https://fb.com/1"]),
+        error_message: null,
+        created_at: "2026-12-27T00:00:00.000Z",
+        updated_at: "2026-12-27T00:00:10.000Z",
+      },
+      {
+        id: "p2",
+        render_job_id: "job-123",
+        provider: "threads",
+        status: "failed",
+        remote_post_ids_json: null,
+        remote_post_urls_json: null,
+        error_message: "Token Threads kedaluwarsa",
+        created_at: "2026-12-27T00:00:00.000Z",
+        updated_at: "2026-12-27T00:00:12.000Z",
+      },
+    ]);
+    expect(card.html).toContain("Ada yang Gagal");
+    expect(card.html).toContain("<blockquote expandable>");
+    expect(card.html).toContain("Token Threads kedaluwarsa");
+    expect(JSON.stringify(card.markup)).toContain("🔁 Coba Ulang Threads");
+    expect(JSON.stringify(card.markup)).toContain('"style":"primary"');
+
+    // 3. Reactions (👀 on Drive URL, ⚡ on hashtag) + show_alert on active job lock
+    const db = new InMemoryD1Mock();
+    const env = createTestEnv(db);
+    const tgCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const body =
+          typeof init?.body === "string"
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : {};
+        if (url.includes("api.telegram.org")) {
+          tgCalls.push({ method: url.split("/").pop() ?? "", body });
+          return Response.json({ ok: true, result: { message_id: 999 } });
+        }
+        if (url.endsWith("/render")) {
+          return Response.json({ ok: true, queue_position: 0 }, { status: 202 });
+        }
+        return new Response("not found", { status: 404 });
+      }),
+    );
+
+    db.sessions.set("1257385840", {
+      user_id: "1257385840",
+      chat_id: "1257385840",
+      state: "ASK_DRIVE_URL",
+      pending_drive_url: null,
+      wake_message_id: null,
+      updated_at: new Date().toISOString(),
+    });
+
+    await sendWebhook(env, {
+      update_id: 700,
+      message: {
+        message_id: 401,
+        from: { id: 1257385840 },
+        chat: { id: 1257385840 },
+        text: "https://drive.google.com/drive/folders/abc999",
+      },
+    });
+    expect(
+      tgCalls.some(
+        (c) =>
+          c.method === "setMessageReaction" &&
+          c.body.message_id === 401 &&
+          JSON.stringify(c.body.reaction).includes("👀"),
+      ),
+    ).toBe(true);
+
+    await sendWebhook(env, {
+      update_id: 701,
+      message: {
+        message_id: 402,
+        from: { id: 1257385840 },
+        chat: { id: 1257385840 },
+        text: "#MisiFase1",
+      },
+    });
+    expect(
+      tgCalls.some(
+        (c) =>
+          c.method === "setMessageReaction" &&
+          c.body.message_id === 402 &&
+          JSON.stringify(c.body.reaction).includes("⚡"),
+      ),
+    ).toBe(true);
+
+    // Click Start while active job exists -> answerCallbackQuery must use show_alert: true
+    await sendWebhook(env, {
+      update_id: 702,
+      callback_query: {
+        id: "cb-active-alert",
+        from: { id: 1257385840 },
+        message: { message_id: 403, chat: { id: 1257385840 } },
+        data: CALLBACK_START_FLOW,
+      },
+    });
+    expect(
+      tgCalls.some(
+        (c) =>
+          c.method === "answerCallbackQuery" &&
+          c.body.callback_query_id === "cb-active-alert" &&
+          c.body.show_alert === true,
+      ),
+    ).toBe(true);
   });
 });

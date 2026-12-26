@@ -20,11 +20,23 @@ services:
       - key: VIDEO_FPS
         value: "24"
       - key: FFMPEG_PRESET
-        value: ultrafast
+        value: superfast
       - key: FFMPEG_CRF
-        value: "25"
+        value: "26"
       - key: FFMPEG_THREADS
         value: "1"
+      - key: FFMPEG_TIMEOUT_SECONDS
+        value: "300"
+      - key: VIDEO_MAXRATE
+        value: 1500k
+      - key: VIDEO_AUDIO_BITRATE
+        value: 96k
+      - key: PHOTO_OPTIMIZE
+        value: "true"
+      - key: PHOTO_MAX_DIMENSION
+        value: "2048"
+      - key: PHOTO_JPEG_QUALITY
+        value: "88"
       - key: ZOOM_SUPERSAMPLE
         value: "1.0"
       - key: MAX_VIDEOS

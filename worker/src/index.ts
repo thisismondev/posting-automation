@@ -19,6 +19,7 @@ import {
   handleTelegramUpdate,
   notifySessionRenderReady,
   sendOrUpdatePublishLinksReport,
+  syncPublishStatusCard,
 } from "./handler.ts";
 import {
   deleteJobMedia,
@@ -245,6 +246,18 @@ export default {
         const manifest = JSON.parse(renderJob.media_manifest_json) as MediaManifest;
         const signedMedia = await signManifestMediaUrls(env, url.origin, renderJob.id, manifest);
 
+        ctx.waitUntil(
+          syncPublishStatusCard(env, renderJob).catch((error) => {
+            console.error(
+              JSON.stringify({
+                message: "publish status card update on claim failed",
+                publish_job_id: publishJob.id,
+                error: error instanceof Error ? error.message : String(error),
+              }),
+            );
+          }),
+        );
+
         return Response.json({
           publish_job_id: publishJob.id,
           render_job_id: renderJob.id,
@@ -298,6 +311,7 @@ export default {
 
         const renderJob = await getJobById(env.DB, publishJob.render_job_id);
         if (renderJob) {
+          const cardUpdated = await syncPublishStatusCard(env, renderJob);
           if (payload.status === "published") {
             await sendOrUpdatePublishLinksReport(env, renderJob);
 
@@ -313,7 +327,7 @@ export default {
             ) {
               await deleteJobMedia(env.MEDIA_BUCKET, renderJob.id);
             }
-          } else {
+          } else if (!cardUpdated) {
             const providerTitle =
               publishJob.provider === "facebook_page"
                 ? "📘 Facebook Page"
@@ -323,8 +337,8 @@ export default {
             await sendTelegramMessage(
               env.TELEGRAM_BOT_TOKEN,
               renderJob.chat_id,
-              `❌ <b>Gagal publish ke ${providerTitle}:</b>\n` +
-                `<code>${escapeHtml((payload.error_message ?? "Kesalahan tidak diketahui").slice(0, 800))}</code>`,
+              `❌ <b>Gagal publish ke ${providerTitle}</b>\n\n` +
+                `<blockquote expandable><b>Detail Teknis:</b>\n${escapeHtml((payload.error_message ?? "Kesalahan tidak diketahui").slice(0, 800))}</blockquote>`,
               "HTML",
             );
           }
@@ -409,8 +423,8 @@ export default {
           const job = await getJobById(env.DB, payload.job_id);
           if (job) {
             const errText =
-              `❌ <b>Gagal memproses konten:</b>\n` +
-              `<code>${escapeHtml((payload.error_message ?? "Terjadi kesalahan di mesin render.").slice(0, 1000))}</code>`;
+              "❌ <b>Gagal memproses konten</b>\n\n" +
+              `<blockquote expandable><b>Detail Teknis:</b>\n${escapeHtml((payload.error_message ?? "Terjadi kesalahan di mesin render.").slice(0, 1000))}</blockquote>`;
             const edited = await safeEditTelegramMessage(
               env.TELEGRAM_BOT_TOKEN,
               job.chat_id,

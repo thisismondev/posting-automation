@@ -3,23 +3,45 @@
 from __future__ import annotations
 
 import gc
+import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 from pathlib import Path
+from typing import Any
 
 from src.config import (
     AUDIO_FADE_OUT_DURATION,
     FFMPEG_CRF,
     FFMPEG_PRESET,
     FFMPEG_THREADS,
+    FFMPEG_TIMEOUT_SECONDS,
+    VIDEO_AUDIO_BITRATE,
     VIDEO_DURATION,
     VIDEO_FPS,
     VIDEO_HEIGHT,
+    VIDEO_MAXRATE,
     VIDEO_WIDTH,
     ZOOM_INCREMENT,
     ZOOM_SUPERSAMPLE,
 )
+
+
+class RenderCancelledError(RuntimeError):
+    """Render dibatalkan secara bersih (misal saat Render menerima SIGTERM)."""
+
+
+def _resolve_video_bitrate_limits() -> tuple[str, str]:
+    """Tentukan maxrate & bufsize FFmpeg yang hemat outbound bandwidth Render Free."""
+    maxrate = VIDEO_MAXRATE.strip() or ("1500k" if VIDEO_WIDTH <= 720 else "3500k")
+    match = re.fullmatch(r"(\d+)([kKmM]?)", maxrate)
+    if match:
+        amount = int(match.group(1))
+        unit = match.group(2)
+        return maxrate, f"{amount * 2}{unit}"
+    return maxrate, "3000k" if VIDEO_WIDTH <= 720 else "7000k"
 
 try:
     from PIL import Image, ImageFilter, ImageOps
@@ -101,14 +123,34 @@ def compose_vertical_frame(
         return None
 
 
+def _terminate_process(proc: subprocess.Popen[Any]) -> None:
+    try:
+        proc.terminate()
+        proc.wait(timeout=3.0)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+
+
 def render_ken_burns_video(
     ffmpeg_path: str,
     image_path: Path,
     audio_path: Path,
     output_path: Path,
+    *,
+    cancel_event: threading.Event | None = None,
+    timeout_seconds: int = FFMPEG_TIMEOUT_SECONDS,
 ) -> None:
-    """Render 1 foto menjadi video vertikal 9:16 (default 1080x1920), durasi 15 detik, slow zoom-in,
-    background blur tanpa distorsi, dan audio acak 15 detik + fade out 1 detik."""
+    """Render 1 foto menjadi video vertikal 9:16, durasi 15 detik, slow zoom-in,
+    background blur tanpa distorsi, audio acak + fade out 1 detik, hemat RAM & bandwidth."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise RenderCancelledError(
+            "Render dibatalkan karena mesin render sedang restart/spin-down."
+        )
+
     total_frames = VIDEO_DURATION * VIDEO_FPS
     fade_out_start = max(0, VIDEO_DURATION - AUDIO_FADE_OUT_DURATION)
 
@@ -149,9 +191,7 @@ def render_ken_burns_video(
             )
 
         filter_complex = f"{video_filter};{audio_filter}"
-
-        maxrate = "2500k" if VIDEO_WIDTH <= 720 else "4500k"
-        bufsize = "5000k" if VIDEO_WIDTH <= 720 else "9000k"
+        maxrate, bufsize = _resolve_video_bitrate_limits()
 
         cmd = [
             ffmpeg_path,
@@ -175,6 +215,8 @@ def render_ken_burns_video(
             "libx264",
             "-preset",
             FFMPEG_PRESET,
+            "-tune",
+            "stillimage",
             "-crf",
             str(FFMPEG_CRF),
             "-maxrate",
@@ -186,7 +228,7 @@ def render_ken_burns_video(
             "-c:a",
             "aac",
             "-b:a",
-            "128k",
+            VIDEO_AUDIO_BITRATE,
             "-t",
             str(VIDEO_DURATION),
             "-movflags",
@@ -196,10 +238,29 @@ def render_ken_burns_video(
             cmd.extend(["-threads", str(FFMPEG_THREADS)])
         cmd.append(str(output_path))
 
-        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if result.returncode != 0 or not output_path.exists():
-            err_detail = (result.stderr or result.stdout or "").strip()
+        err_log_path = tmp_dir / "ffmpeg_stderr.log"
+        deadline = time.monotonic() + max(30, timeout_seconds)
+        with err_log_path.open("w+", encoding="utf-8", errors="replace") as err_fh:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err_fh)
+            while proc.poll() is None:
+                if cancel_event is not None and cancel_event.is_set():
+                    _terminate_process(proc)
+                    raise RenderCancelledError(
+                        "Render dibatalkan karena mesin render sedang restart/spin-down."
+                    )
+                if time.monotonic() >= deadline:
+                    _terminate_process(proc)
+                    raise RuntimeError(
+                        f"FFmpeg timeout melewati {timeout_seconds} detik saat merender '{output_path.name}'."
+                    )
+                time.sleep(0.25)
+
+            returncode = proc.returncode
+            err_fh.seek(0)
+            err_detail = err_fh.read().strip()
+
+        if returncode != 0 or not output_path.exists():
             raise RuntimeError(
                 f"FFmpeg gagal merender '{output_path.name}' dari '{image_path.name}'. "
-                f"Detail: {err_detail or 'Exit code ' + str(result.returncode)}"
+                f"Detail: {err_detail or 'Exit code ' + str(returncode)}"
             )

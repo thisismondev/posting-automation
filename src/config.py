@@ -69,6 +69,16 @@ ZOOM_SUPERSAMPLE = _env_float("ZOOM_SUPERSAMPLE", 1.5, 1.0)
 FFMPEG_PRESET = _env_str("FFMPEG_PRESET", "veryfast")
 FFMPEG_CRF = _env_int("FFMPEG_CRF", 24, min_value=18, max_value=32)
 FFMPEG_THREADS = _env_int("FFMPEG_THREADS", 0, 0)
+FFMPEG_TIMEOUT_SECONDS = _env_int("FFMPEG_TIMEOUT_SECONDS", 300, min_value=60)
+VIDEO_MAXRATE = _env_str("VIDEO_MAXRATE", "")
+VIDEO_AUDIO_BITRATE = _env_str("VIDEO_AUDIO_BITRATE", "96k")
+
+PHOTO_OPTIMIZE = _env_str("PHOTO_OPTIMIZE", "true").lower() not in ("0", "false", "no", "off")
+PHOTO_MAX_DIMENSION = _env_int("PHOTO_MAX_DIMENSION", 2048, min_value=720)
+PHOTO_JPEG_QUALITY = _env_int("PHOTO_JPEG_QUALITY", 88, min_value=60, max_value=95)
+PHOTO_OPTIMIZE_THRESHOLD_BYTES = _env_int(
+    "PHOTO_OPTIMIZE_THRESHOLD_BYTES", 1_500_000, min_value=100_000
+)
 
 APP_TZ_OFFSET_HOURS = _env_int("APP_TZ_OFFSET_HOURS", 8, min_value=-12, max_value=14)
 APP_TZ_LABEL = _env_str("APP_TZ_LABEL", "WITA")
