@@ -295,10 +295,20 @@ export async function createOAuthState(
     .run();
 }
 
+export async function pruneExpiredOAuthStates(db: D1Database): Promise<number> {
+  const now = new Date().toISOString();
+  const res = await db
+    .prepare("DELETE FROM oauth_states WHERE expires_at < ?")
+    .bind(now)
+    .run();
+  return res.meta?.changes ?? 0;
+}
+
 export async function consumeOAuthState(
   db: D1Database,
   state: string,
   expectedProvider: OAuthProvider,
+  expectedUserId?: string,
 ): Promise<OAuthStateRow | null> {
   const row = await db
     .prepare(
@@ -310,11 +320,15 @@ export async function consumeOAuthState(
   if (!row) {
     return null;
   }
-  await db.prepare("DELETE FROM oauth_states WHERE state = ?").bind(state).run();
-
   if (row.provider !== expectedProvider) {
     return null;
   }
+  if (expectedUserId && row.user_id !== expectedUserId) {
+    return null;
+  }
+
+  await db.prepare("DELETE FROM oauth_states WHERE state = ?").bind(state).run();
+
   const expMs = Date.parse(row.expires_at);
   if (!Number.isFinite(expMs) || expMs < Date.now()) {
     return null;

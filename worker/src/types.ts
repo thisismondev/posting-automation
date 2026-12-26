@@ -11,6 +11,7 @@ export interface WorkerEnv {
   ALLOWED_USER_IDS?: string;
   WORKER_CALLBACK_SECRET: string;
   TOKEN_ENCRYPTION_KEY?: string;
+  OAUTH_CALLBACK_BASE_URL?: string;
   META_APP_ID?: string;
   META_APP_SECRET?: string;
   META_GRAPH_VERSION?: string;

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import html
 import json
 import os
 import queue
@@ -15,13 +16,66 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
+import httpx
+
 from src.config import configure_console, list_audio_files
 from src.job_runner import fetch_pending_job_ids, notify_renderer_ready, run_job_by_id
 from src.publishers import fetch_pending_publish_job_ids, run_publish_job_by_id
 
 JOB_ID_PATTERN = re.compile(r"^[0-9a-fA-F-]{16,64}$")
+OAUTH_LOG_QUERY_PATTERN = re.compile(r"(/oauth/[^\s?]+)\?[^\s\"']+")
+OAUTH_PROXY_GET_PATHS = frozenset(
+    {
+        "/oauth/meta/callback",
+        "/oauth/threads/callback",
+        "/oauth/meta/deauthorize",
+        "/oauth/meta/data-deletion",
+    }
+)
+OAUTH_PROXY_POST_PATHS = frozenset(
+    {
+        "/oauth/meta/deauthorize",
+        "/oauth/meta/data-deletion",
+    }
+)
+OAUTH_PROXY_TIMEOUT_SECONDS = 25.0
 MAX_BODY_BYTES = 16 * 1024
 SHUTDOWN_WAIT_SECONDS = 20.0
+
+
+def _redact_request_path(raw_path: str) -> str:
+    """Sembunyikan query string (?code=...&state=...) pada endpoint /oauth/* di log server."""
+    path_only, sep, _query = raw_path.partition("?")
+    if sep and path_only.startswith("/oauth/"):
+        return f"{path_only}?<redacted>"
+    return raw_path
+
+
+def _oauth_proxy_error_html(detail: str) -> bytes:
+    safe_detail = html.escape(detail[:300])
+    doc = f"""<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Proxy OAuth Sementara Gagal</title>
+  <style>
+    body {{ font-family: system-ui, -apple-system, sans-serif; max-width: 540px; margin: 48px auto; padding: 0 20px; color: #111; line-height: 1.5; }}
+    .card {{ border: 1px solid #e5e7eb; border-radius: 12px; padding: 24px; background: #fff; box-shadow: 0 2px 10px rgba(0,0,0,0.04); }}
+    h1 {{ font-size: 20px; margin-top: 0; }}
+    code {{ background: #f3f4f6; padding: 2px 6px; border-radius: 4px; word-break: break-all; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Gagal Meneruskan Callback OAuth</h1>
+    <p>Mesin proxy Render belum bisa menghubungi server bot Cloudflare Worker.</p>
+    <p><b>Cara cepat (cadangan):</b> Salin (<i>copy</i>) seluruh URL di address bar browser ini lalu tempel (<i>paste</i>) langsung ke chat bot Telegram <b>Posting Misi</b>.</p>
+    <p><code>{safe_detail}</code></p>
+  </div>
+</body>
+</html>"""
+    return doc.encode("utf-8")
 
 
 def _get_memory_rss_mb() -> float | None:
@@ -153,21 +207,66 @@ class RenderJobManager:
 def build_handler_class(
     manager: RenderJobManager,
     callback_secret: str,
+    worker_base_url: str | None = None,
 ) -> type[BaseHTTPRequestHandler]:
+    normalized_worker_url = worker_base_url.rstrip("/") if worker_base_url else None
+
     class RenderRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, format: str, *args: Any) -> None:
-            print(f"[render_server] {self.command} {self.path} -> {format % args}", flush=True)
+            safe_path = _redact_request_path(self.path)
+            safe_detail = OAUTH_LOG_QUERY_PATTERN.sub(r"\1?<redacted>", format % args)
+            print(f"[render_server] {self.command} {safe_path} -> {safe_detail}", flush=True)
+
+        def _send_bytes(self, status: int, content_type: str, raw: bytes) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            if self.close_connection:
+                self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
 
         def _send_json(self, status: int, payload: dict[str, Any]) -> None:
             raw = json.dumps(payload).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(raw)
+            self._send_bytes(status, "application/json; charset=utf-8", raw)
+
+        def _proxy_oauth_to_worker(self, method: str, body: bytes | None = None) -> None:
+            if not normalized_worker_url:
+                self._send_bytes(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    "text/html; charset=utf-8",
+                    _oauth_proxy_error_html("WORKER_BASE_URL belum dikonfigurasi pada Render."),
+                )
+                return
+
+            target_url = f"{normalized_worker_url}{self.path}"
+            headers: dict[str, str] = {
+                "X-Callback-Secret": callback_secret,
+                "X-OAuth-Proxy": "render",
+            }
+            if body is not None:
+                incoming_ct = self.headers.get("Content-Type")
+                if incoming_ct:
+                    headers["Content-Type"] = incoming_ct
+
+            try:
+                with httpx.Client(
+                    timeout=OAUTH_PROXY_TIMEOUT_SECONDS,
+                    follow_redirects=False,
+                    trust_env=False,
+                ) as client:
+                    resp = client.request(method, target_url, headers=headers, content=body)
+                content_type = resp.headers.get("content-type", "text/html; charset=utf-8")
+                self._send_bytes(resp.status_code, content_type, resp.content)
+            except Exception as exc:
+                self._send_bytes(
+                    HTTPStatus.BAD_GATEWAY,
+                    "text/html; charset=utf-8",
+                    _oauth_proxy_error_html(str(exc)),
+                )
 
         def _is_authorized(self) -> bool:
             provided = self.headers.get("X-Callback-Secret")
@@ -175,6 +274,10 @@ def build_handler_class(
 
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
+            if path in OAUTH_PROXY_GET_PATHS:
+                self._proxy_oauth_to_worker("GET")
+                return
+
             if path == "/health":
                 st = manager.status()
                 self._send_json(
@@ -205,6 +308,19 @@ def build_handler_class(
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
+            if path in OAUTH_PROXY_POST_PATHS:
+                try:
+                    content_length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid Content-Length"})
+                    return
+                if content_length < 0 or content_length > MAX_BODY_BYTES:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid body size"})
+                    return
+                raw_body = self.rfile.read(content_length) if content_length > 0 else b""
+                self._proxy_oauth_to_worker("POST", raw_body)
+                return
+
             if path not in ("/render", "/publish"):
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
                 return
@@ -214,6 +330,12 @@ def build_handler_class(
                 return
 
             if manager.is_shutting_down:
+                try:
+                    pending_len = int(self.headers.get("Content-Length", "0"))
+                    if 0 < pending_len <= MAX_BODY_BYTES:
+                        self.rfile.read(pending_len)
+                except Exception:
+                    pass
                 self.close_connection = True
                 self._send_json(
                     HTTPStatus.SERVICE_UNAVAILABLE,
@@ -287,9 +409,14 @@ def create_server(
     callback_secret: str,
     job_executor: Callable[[str], bool],
     publish_executor: Callable[[str], bool] | None = None,
+    worker_base_url: str | None = None,
 ) -> tuple[ThreadingHTTPServer, RenderJobManager]:
     manager = RenderJobManager(job_executor, publish_executor=publish_executor)
-    handler_cls = build_handler_class(manager, callback_secret)
+    handler_cls = build_handler_class(
+        manager,
+        callback_secret,
+        worker_base_url=worker_base_url,
+    )
     server = ThreadingHTTPServer((host, port), handler_cls)
     return server, manager
 
@@ -401,6 +528,7 @@ def main() -> int:
         callback_secret,
         executor,
         publish_executor=publish_executor,
+        worker_base_url=worker_base_url,
     )
     cancel_holder.append(manager.cancel_event)
 

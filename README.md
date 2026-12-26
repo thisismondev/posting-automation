@@ -53,7 +53,7 @@ Posting Misi/
 │   ├── config.py                # [Prod & Dev] Path, env video/FFmpeg, formatter durasi & WITA
 │   ├── drive.py                 # [Prod & Dev] Validasi & download maks. 2 foto acak Google Drive
 │   ├── video.py                 # [Prod & Dev] Pre-composite Pillow & render FFmpeg 9:16 hemat RAM
-│   ├── render_server.py         # [Prod] HTTP server Render (/health, /audio, /render) + antrean
+│   ├── render_server.py         # [Prod] HTTP server Render (/health, /audio, /render, /publish, proxy /oauth/*) + antrean
 │   ├── job_runner.py            # [Prod] Eksekusi job cloud, upload bertahap ke Telegram & callback
 │   ├── pipeline.py              # [Prod: check_prerequisites | Dev: generate_assets & CLI]
 │   ├── telegram_bot.py          # [Dev/Lokal] Telegram Bot lokal mode polling
@@ -94,7 +94,7 @@ Posting Misi/
 | Perintah | Fungsi |
 | :--- | :--- |
 | `/start` | Tampilkan layar awal & tombol **`🚀 Start`** |
-| `/connect` | Hubungkan akun **Facebook Page + Instagram** & **Threads** via OAuth 2.0 |
+| `/connect` | Hubungkan akun **Facebook Page + Instagram** & **Threads** via OAuth 2.0 (auto-wake proxy callback Render `*.onrender.com` agar 1 klik di browser bebas blokir ISP, plus cadangan *paste* URL callback di chat) |
 | `/accounts` | Cek status koneksi akun Meta, masa berlaku token, refresh Threads, atau putus akun |
 | `/status` | Cek status mesin render, job terakhir (timestamp **WITA**), serta tombol **`🧹 Reset Job Macet`** jika ada job tersangkut |
 | `/audio` | Lihat daftar file `.mp3` yang tersedia di mesin render |

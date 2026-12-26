@@ -7,6 +7,7 @@ import {
   formatWitaTimestamp,
 } from "../src/handler.ts";
 import worker from "../src/index.ts";
+import { parseOAuthCallbackUrl, resolveOAuthCallbackOrigin } from "../src/oauth.ts";
 import { extractDriveUrlAndOptionalHashtag, validateDriveUrl } from "../src/parser.ts";
 import {
   CALLBACK_CANCEL_FLOW,
@@ -330,6 +331,17 @@ class InMemoryD1Mock {
           ];
           self.oauthStates.set(state, { state, provider, user_id, chat_id, expires_at });
           return { meta: { changes: 1 } };
+        }
+        if (sql.includes("DELETE FROM oauth_states WHERE expires_at < ?")) {
+          const cutoff = String(args[0]);
+          let changes = 0;
+          for (const [k, row] of self.oauthStates.entries()) {
+            if (row.expires_at < cutoff) {
+              self.oauthStates.delete(k);
+              changes += 1;
+            }
+          }
+          return { meta: { changes } };
         }
         if (sql.includes("DELETE FROM oauth_states")) {
           const existed = self.oauthStates.delete(String(args[0]));
@@ -1223,8 +1235,14 @@ describe("worker HTTP routes & wake-first Render flow", () => {
         if (url.startsWith("https://graph.threads.net/access_token")) {
           return Response.json({ access_token: "long-threads-token", expires_in: 5184000 });
         }
+        if (url.endsWith("/health")) {
+          return Response.json({ ok: true, service: "posting-misi-renderer" });
+        }
         if (url.startsWith("https://graph.threads.net/v1.0/me")) {
           return Response.json({ id: "th_77", username: "postingmisi_th" });
+        }
+        if (url.endsWith("/health")) {
+          return Response.json({ ok: true, service: "posting-misi-renderer" });
         }
         if (url.endsWith("/publish")) {
           const body = JSON.parse(String(init?.body ?? "{}")) as { publish_job_id: string };
@@ -1538,5 +1556,259 @@ describe("worker HTTP routes & wake-first Render flow", () => {
           c.body.show_alert === true,
       ),
     ).toBe(true);
+  });
+
+  it("completes Meta and Threads OAuth when user pastes callback URL directly into Telegram chat", async () => {
+    const parsedMeta = parseOAuthCallbackUrl(
+      "https://example.workers.dev/oauth/meta/callback?code=abc123&state=st_meta#_=_",
+      "https://example.workers.dev",
+    );
+    expect(parsedMeta).toEqual({
+      provider: "meta",
+      code: "abc123",
+      state: "st_meta",
+      oauthError: null,
+      redirectUri: "https://example.workers.dev/oauth/meta/callback",
+    });
+
+    const parsedForeign = parseOAuthCallbackUrl(
+      "https://evil.example/oauth/meta/callback?code=x&state=y",
+      "https://example.workers.dev",
+    );
+    expect(parsedForeign).toBeNull();
+
+    const db = new InMemoryD1Mock();
+    const env = createTestEnv(db, {
+      TOKEN_ENCRYPTION_KEY: "test-enc-key-paste-32",
+      META_APP_ID: "meta-app-1",
+      META_APP_SECRET: "meta-secret-1",
+      THREADS_APP_ID: "threads-app-1",
+      THREADS_APP_SECRET: "threads-secret-1",
+    });
+
+    const tgTexts: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("api.telegram.org")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { text?: string };
+          if (body.text) tgTexts.push(body.text);
+          return Response.json({ ok: true, result: { message_id: 900 } });
+        }
+        if (url.includes("graph.facebook.com") && url.includes("oauth/access_token")) {
+          if (url.includes("fb_exchange_token")) {
+            return Response.json({ access_token: "long-user-ig", expires_in: 5184000 });
+          }
+          return Response.json({ access_token: "short-user-meta" });
+        }
+        if (url.includes("graph.facebook.com") && url.includes("/me/accounts")) {
+          return Response.json({
+            data: [
+              {
+                id: "page_55",
+                name: "Misi Page",
+                access_token: "perm-page-fb",
+                instagram_business_account: { id: "ig_55", username: "misi_ig" },
+              },
+            ],
+          });
+        }
+        if (url === "https://graph.threads.net/oauth/access_token") {
+          return Response.json({ access_token: "short-th", user_id: "th_55" });
+        }
+        if (url.startsWith("https://graph.threads.net/access_token")) {
+          return Response.json({ access_token: "long-th", expires_in: 5184000 });
+        }
+        if (url.endsWith("/health")) {
+          return Response.json({ ok: true, service: "posting-misi-renderer" });
+        }
+        if (url.startsWith("https://graph.threads.net/v1.0/me")) {
+          return Response.json({ id: "th_55", username: "misi_th" });
+        }
+        return new Response(`unexpected ${url}`, { status: 404 });
+      }),
+    );
+
+    // 1. User runs /connect
+    await sendWebhook(env, {
+      update_id: 800,
+      message: {
+        message_id: 500,
+        from: { id: 1257385840 },
+        chat: { id: 1257385840 },
+        text: "/connect",
+      },
+    });
+    const metaState = [...db.oauthStates.values()].find((s) => s.provider === "meta")!;
+    const threadsState = [...db.oauthStates.values()].find((s) => s.provider === "threads")!;
+
+    // 2. User pastes Meta callback URL (with #_=_ fragment) directly into Telegram
+    await sendWebhook(env, {
+      update_id: 801,
+      message: {
+        message_id: 501,
+        from: { id: 1257385840 },
+        chat: { id: 1257385840 },
+        text: `https://example.workers.dev/oauth/meta/callback?code=c_meta_paste&state=${metaState.state}#_=_`,
+      },
+    });
+    expect(db.socialAccounts.has("facebook_page")).toBe(true);
+    expect(db.socialAccounts.has("instagram")).toBe(true);
+    expect(tgTexts.some((t) => t.includes("Akun Meta berhasil dihubungkan"))).toBe(true);
+
+    // 3. Replaying the exact same URL must fail (state already consumed)
+    await sendWebhook(env, {
+      update_id: 802,
+      message: {
+        message_id: 502,
+        from: { id: 1257385840 },
+        chat: { id: 1257385840 },
+        text: `https://example.workers.dev/oauth/meta/callback?code=c_meta_paste&state=${metaState.state}`,
+      },
+    });
+    expect(tgTexts.some((t) => t.includes("Sesi OAuth Kedaluwarsa"))).toBe(true);
+
+    // 4. User pastes Threads callback URL (with #_ fragment) directly into Telegram
+    await sendWebhook(env, {
+      update_id: 803,
+      message: {
+        message_id: 503,
+        from: { id: 1257385840 },
+        chat: { id: 1257385840 },
+        text: `https://posting-misi-renderer.onrender.com/oauth/threads/callback?code=c_th_paste&state=${threadsState.state}#_`,
+      },
+    });
+    expect(db.socialAccounts.has("threads")).toBe(true);
+    expect(tgTexts.some((t) => t.includes("Akun Threads berhasil dihubungkan"))).toBe(true);
+  });
+
+  it("uses Render proxy origin for /connect OAuth links, auto-wakes Render, and matches redirect_uri on callback", async () => {
+    const db = new InMemoryD1Mock();
+    const env = createTestEnv(db, {
+      TOKEN_ENCRYPTION_KEY: "test-enc-key-proxy-32",
+      META_APP_ID: "meta-app-1",
+      META_APP_SECRET: "meta-secret-1",
+      THREADS_APP_ID: "threads-app-1",
+      THREADS_APP_SECRET: "threads-secret-1",
+    });
+
+    // 1. Origin resolution checks (default Render, explicit override, opt-out 'worker')
+    expect(resolveOAuthCallbackOrigin(env, "https://example.workers.dev")).toBe(
+      "https://posting-misi-renderer.onrender.com",
+    );
+    expect(
+      resolveOAuthCallbackOrigin(
+        { ...env, OAUTH_CALLBACK_BASE_URL: "https://oauth.custom.id/sub" },
+        "https://example.workers.dev",
+      ),
+    ).toBe("https://oauth.custom.id");
+    expect(
+      resolveOAuthCallbackOrigin(
+        { ...env, OAUTH_CALLBACK_BASE_URL: "worker" },
+        "https://example.workers.dev",
+      ),
+    ).toBe("https://example.workers.dev");
+
+    // 2. /connect saat Render waking (ping #1 timeout -> kirim pesan ⏳ -> ping #2 ready -> auto-edit 🟢)
+    let healthAttempt = 0;
+    const tgCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+    const seenRedirectUris: string[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/health")) {
+          healthAttempt += 1;
+          if (healthAttempt === 1) {
+            const err = new Error("timeout");
+            err.name = "TimeoutError";
+            throw err;
+          }
+          return Response.json({ ok: true, service: "posting-misi-renderer" });
+        }
+        if (url.includes("api.telegram.org")) {
+          const method = url.split("/").pop() ?? "";
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          tgCalls.push({ method, body });
+          return Response.json({ ok: true, result: { message_id: 950 } });
+        }
+        if (url.includes("graph.facebook.com") && url.includes("oauth/access_token")) {
+          const parsed = new URL(url);
+          const redir = parsed.searchParams.get("redirect_uri");
+          if (redir) seenRedirectUris.push(redir);
+          if (url.includes("fb_exchange_token")) {
+            return Response.json({ access_token: "long-user-proxy", expires_in: 5184000 });
+          }
+          return Response.json({ access_token: "short-user-proxy" });
+        }
+        if (url.includes("graph.facebook.com") && url.includes("/me/accounts")) {
+          return Response.json({
+            data: [
+              {
+                id: "page_proxy",
+                name: "Proxy Page",
+                access_token: "perm-page-proxy",
+                instagram_business_account: { id: "ig_proxy", username: "proxy_ig" },
+              },
+            ],
+          });
+        }
+        return new Response(`unexpected ${url}`, { status: 404 });
+      }),
+    );
+
+    await sendWebhook(env, {
+      update_id: 850,
+      message: {
+        message_id: 600,
+        from: { id: 1257385840 },
+        chat: { id: 1257385840 },
+        text: "/connect",
+      },
+    });
+
+    expect(healthAttempt).toBe(2);
+    const sendMsg = tgCalls.find((c) => c.method === "sendMessage")!;
+    const editMsg = tgCalls.find((c) => c.method === "editMessageText")!;
+    expect(String(sendMsg.body.text)).toContain("sedang dibangunkan");
+    expect(String(editMsg.body.text)).toContain("Sudah siap!");
+
+    // Verifikasi tombol OAuth memakai redirect_uri Render (*.onrender.com)
+    const buttons = (
+      sendMsg.body.reply_markup as { inline_keyboard: Array<Array<{ url: string }>> }
+    ).inline_keyboard.flat();
+    const metaAuthUrl = new URL(buttons[0].url);
+    const threadsAuthUrl = new URL(buttons[1].url);
+    expect(metaAuthUrl.searchParams.get("redirect_uri")).toBe(
+      "https://posting-misi-renderer.onrender.com/oauth/meta/callback",
+    );
+    expect(threadsAuthUrl.searchParams.get("redirect_uri")).toBe(
+      "https://posting-misi-renderer.onrender.com/oauth/threads/callback",
+    );
+
+    // 3. Simulasi callback yang diteruskan Render proxy ke Worker -> token exchange pakai redirect_uri Render
+    const metaState = metaAuthUrl.searchParams.get("state")!;
+    const { ctx } = createMockCtx();
+    const cbRes = await worker.fetch(
+      new Request(
+        `https://example.workers.dev/oauth/meta/callback?code=c_proxy&state=${metaState}`,
+        {
+          headers: {
+            "X-Callback-Secret": env.WORKER_CALLBACK_SECRET,
+            "X-OAuth-Proxy": "render",
+          },
+        },
+      ),
+      env,
+      ctx,
+    );
+    expect(cbRes.status).toBe(200);
+    expect(seenRedirectUris).toContain(
+      "https://posting-misi-renderer.onrender.com/oauth/meta/callback",
+    );
+    expect(db.socialAccounts.get("facebook_page")?.account_name).toBe("Proxy Page");
+    expect(db.socialAccounts.get("instagram")?.account_name).toBe("@proxy_ig");
   });
 });

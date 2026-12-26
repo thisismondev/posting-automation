@@ -22,9 +22,14 @@ import {
   upsertUserSession,
 } from "./db.ts";
 import {
+  completeMetaOAuthFromParams,
+  completeThreadsOAuthFromParams,
   createMetaOAuthLink,
   createThreadsOAuthLink,
   ensureFreshThreadsToken,
+  parseOAuthCallbackUrl,
+  resolveAllowedOAuthOrigins,
+  resolveOAuthCallbackOrigin,
 } from "./oauth.ts";
 import {
   escapeHtml,
@@ -37,6 +42,7 @@ import {
 import {
   listRenderAudioFiles,
   pingRenderHealth,
+  resolveRenderBaseUrl,
   triggerPublishJob,
   triggerRenderJob,
 } from "./renderer.ts";
@@ -817,6 +823,23 @@ async function handleResetActiveJobsCallback(
   );
 }
 
+function formatConnectMessageHtml(
+  proxyStatusLine: string | null,
+  notes: string[],
+): string {
+  const statusBlock = proxyStatusLine ? `${proxyStatusLine}\n\n` : "";
+  const noteBlock = notes.length > 0 ? `\n\n${notes.join("\n")}` : "";
+  return (
+    "🔗 <b>Hubungkan Akun Media Sosial (OAuth Resmi)</b>\n\n" +
+    statusBlock +
+    "Pilih tombol di bawah untuk login &amp; memberi izin (link berlaku 15 menit):\n" +
+    "• <b>Facebook Page + Instagram</b>: cukup 1x login (pastikan IG bertipe Business/Creator dan tertaut ke FB Page).\n" +
+    "• <b>Threads</b>: login terpisah (pastikan sudah menerima undangan <i>Threads Testers</i> bila App di mode Development).\n\n" +
+    "💡 <i>Cadangan: jika halaman callback browser gagal/timeout, salin URL dari address bar lalu tempel langsung ke chat ini.</i>" +
+    noteBlock
+  );
+}
+
 async function handleConnectCommand(
   env: WorkerEnv,
   workerOrigin: string,
@@ -852,19 +875,106 @@ async function handleConnectCommand(
     return;
   }
 
-  const noteBlock = notes.length > 0 ? `\n\n${notes.join("\n")}` : "";
+  const callbackOrigin = resolveOAuthCallbackOrigin(env, workerOrigin);
+  const renderBase = resolveRenderBaseUrl(env);
+  const renderOrigin = renderBase ? new URL(renderBase).origin : null;
+  const usingRenderProxy = Boolean(renderOrigin && callbackOrigin === renderOrigin);
+
+  let proxyStatusLine: string | null = null;
+  let shouldWaitForWarmup = false;
+
+  if (usingRenderProxy) {
+    const quickPing = await pingRenderHealth(env, 3_500);
+    if (quickPing.status === "ready") {
+      proxyStatusLine =
+        "🟢 <b>Proxy callback Render: Siap</b> (klik <i>Izinkan</i> langsung selesai di browser).";
+    } else if (quickPing.status === "waking") {
+      proxyStatusLine =
+        "⏳ <b>Proxy callback Render sedang dibangunkan (~30–45 detik)...</b>\n" +
+        "Anda boleh langsung klik tombol di bawah atau tunggu sebentar sampai status berubah 🟢 Siap.";
+      shouldWaitForWarmup = true;
+    } else {
+      proxyStatusLine =
+        `⚠️ <b>Proxy callback Render belum merespons</b> (<code>${escapeHtml(quickPing.message.slice(0, 120))}</code>).`;
+    }
+  }
+
   const markup: InlineKeyboardMarkup = { inline_keyboard: rows };
-  await sendTelegramMessage(
+  const connectMsgId = await sendTelegramMessage(
     env.TELEGRAM_BOT_TOKEN,
     chatId,
-    "🔗 <b>Hubungkan Akun Media Sosial (OAuth Resmi)</b>\n\n" +
-      "Pilih tombol di bawah untuk login &amp; memberi izin (link berlaku 10 menit):\n" +
-      "• <b>Facebook Page + Instagram</b>: cukup 1x login (pastikan IG bertipe Business/Creator dan tertaut ke FB Page).\n" +
-      "• <b>Threads</b>: login terpisah (pastikan akun sudah menerima undangan <i>Threads Testers</i> bila App di mode Development)." +
-      noteBlock,
+    formatConnectMessageHtml(proxyStatusLine, notes),
     "HTML",
     markup,
   );
+
+  if (shouldWaitForWarmup && connectMsgId) {
+    const followUpPing = await pingRenderHealth(env, 24_000);
+    if (followUpPing.status === "ready") {
+      await safeEditTelegramMessage(
+        env.TELEGRAM_BOT_TOKEN,
+        chatId,
+        connectMsgId,
+        formatConnectMessageHtml(
+          "🟢 <b>Proxy callback Render: Sudah siap!</b> Klik tombol di bawah untuk login otomatis 1 klik.",
+          notes,
+        ),
+        "HTML",
+        markup,
+      );
+    }
+  }
+}
+
+async function handlePastedOAuthCallbackUrl(
+  env: WorkerEnv,
+  userId: string,
+  chatId: string,
+  rawText: string,
+  workerOrigin: string,
+): Promise<boolean> {
+  const allowedOrigins = resolveAllowedOAuthOrigins(env, workerOrigin);
+  const parsed = parseOAuthCallbackUrl(rawText, allowedOrigins);
+  if (!parsed) {
+    return false;
+  }
+
+  const result =
+    parsed.provider === "meta"
+      ? await completeMetaOAuthFromParams(env, {
+          code: parsed.code,
+          state: parsed.state,
+          oauthError: parsed.oauthError,
+          redirectUri: parsed.redirectUri,
+          expectedUserId: userId,
+          notifyTelegram: false,
+        })
+      : await completeThreadsOAuthFromParams(env, {
+          code: parsed.code,
+          state: parsed.state,
+          oauthError: parsed.oauthError,
+          redirectUri: parsed.redirectUri,
+          expectedUserId: userId,
+          notifyTelegram: false,
+        });
+
+  if (result.ok) {
+    const label = parsed.provider === "meta" ? "Meta" : "Threads";
+    await sendTelegramMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      `✅ <b>Akun ${label} berhasil dihubungkan!</b>\n\n${(result.summaryLines ?? []).join("\n")}\n\nCek status lengkap kapan saja lewat /accounts.`,
+      "HTML",
+    );
+  } else {
+    await sendTelegramMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      `❌ <b>${escapeHtml(result.title)}:</b>\n<code>${escapeHtml((result.error ?? "Gagal memproses OAuth.").slice(0, 600))}</code>`,
+      "HTML",
+    );
+  }
+  return true;
 }
 
 async function buildAccountsStatusView(
@@ -1223,6 +1333,11 @@ export async function handleTelegramUpdate(
       chatId,
       "⛔ Maaf, akun Anda tidak memiliki izin untuk memakai bot ini.",
     );
+    return;
+  }
+
+  // Izinkan paste URL callback OAuth langsung di chat Telegram (bypass blokir ISP *.workers.dev)
+  if (await handlePastedOAuthCallbackUrl(env, userId, chatId, text, workerOrigin)) {
     return;
   }
 

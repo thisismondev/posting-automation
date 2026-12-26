@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import json
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +16,7 @@ import httpx
 from PIL import Image
 
 from src.job_runner import TelegramHttpClient, optimize_photo_for_delivery
-from src.render_server import create_server
+from src.render_server import _redact_request_path, create_server
 from src.video import RenderCancelledError, render_ken_burns_video
 
 
@@ -166,6 +169,135 @@ class TestRenderFreePlanHardening(unittest.TestCase):
             server.server_close()
             manager.shutdown(timeout=2.0)
             srv_thread.join(timeout=2.0)
+
+    def test_render_server_oauth_proxy_forwards_and_redacts_logs(self) -> None:
+        self.assertEqual(
+            _redact_request_path("/oauth/meta/callback?code=SECRET123&state=st1"),
+            "/oauth/meta/callback?<redacted>",
+        )
+        self.assertEqual(_redact_request_path("/health?x=1"), "/health?x=1")
+
+        received: list[dict[str, Any]] = []
+
+        class MockWorkerHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                received.append(
+                    {
+                        "method": "GET",
+                        "path": self.path,
+                        "secret": self.headers.get("X-Callback-Secret"),
+                        "proxy": self.headers.get("X-OAuth-Proxy"),
+                    }
+                )
+                body = b"<html><body><h1>Koneksi Meta Berhasil</h1></body></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b""
+                received.append(
+                    {
+                        "method": "POST",
+                        "path": self.path,
+                        "secret": self.headers.get("X-Callback-Secret"),
+                        "body": raw.decode("utf-8"),
+                    }
+                )
+                body = json.dumps({"ok": True, "type": "deauthorize"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), MockWorkerHandler)
+        upstream_port = upstream.server_address[1]
+        upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        upstream_thread.start()
+
+        server, manager = create_server(
+            "127.0.0.1",
+            0,
+            "cb-secret-oauth",
+            job_executor=lambda _job_id: True,
+            worker_base_url=f"http://127.0.0.1:{upstream_port}",
+        )
+        port = server.server_address[1]
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+
+        captured_stdout = io.StringIO()
+        try:
+            with redirect_stdout(captured_stdout), httpx.Client(timeout=5.0, trust_env=False) as client:
+                # 1. GET /oauth/meta/callback diteruskan ke Worker
+                r_meta = client.get(
+                    f"http://127.0.0.1:{port}/oauth/meta/callback?code=SUPER_SECRET_CODE&state=st_abc"
+                )
+                self.assertEqual(r_meta.status_code, 200)
+                self.assertIn("Koneksi Meta Berhasil", r_meta.text)
+                self.assertEqual(r_meta.headers.get("cache-control"), "no-store")
+
+                # 2. GET /oauth/threads/callback diteruskan ke Worker
+                r_th = client.get(
+                    f"http://127.0.0.1:{port}/oauth/threads/callback?code=TH_SECRET_99&state=st_th"
+                )
+                self.assertEqual(r_th.status_code, 200)
+
+                # 3. POST /oauth/meta/deauthorize diteruskan ke Worker
+                r_deauth = client.post(
+                    f"http://127.0.0.1:{port}/oauth/meta/deauthorize",
+                    content="signed_request=xyz",
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                self.assertEqual(r_deauth.status_code, 200)
+                self.assertTrue(r_deauth.json()["ok"])
+
+                # 4. Path di luar whitelist tetap 404 (bukan open proxy)
+                r_unknown = client.get(f"http://127.0.0.1:{port}/oauth/arbitrary")
+                self.assertEqual(r_unknown.status_code, 404)
+
+            self.assertEqual(len(received), 3)
+            self.assertEqual(received[0]["path"], "/oauth/meta/callback?code=SUPER_SECRET_CODE&state=st_abc")
+            self.assertEqual(received[0]["secret"], "cb-secret-oauth")
+            self.assertEqual(received[0]["proxy"], "render")
+            self.assertEqual(received[1]["path"], "/oauth/threads/callback?code=TH_SECRET_99&state=st_th")
+            self.assertEqual(received[2]["body"], "signed_request=xyz")
+
+            # Pastikan OAuth code tidak bocor ke stdout log Render
+            logs = captured_stdout.getvalue()
+            self.assertNotIn("SUPER_SECRET_CODE", logs)
+            self.assertNotIn("TH_SECRET_99", logs)
+            self.assertIn("/oauth/meta/callback?<redacted>", logs)
+
+            # 5. Upstream mati -> balas 502 HTML ramah + instruksi fallback paste-URL
+            upstream.shutdown()
+            upstream.server_close()
+            upstream_thread.join(timeout=2.0)
+
+            with httpx.Client(timeout=5.0, trust_env=False) as client:
+                r_down = client.get(
+                    f"http://127.0.0.1:{port}/oauth/meta/callback?code=x&state=y"
+                )
+                self.assertEqual(r_down.status_code, 502)
+                self.assertIn("Gagal Meneruskan Callback OAuth", r_down.text)
+                self.assertIn("tempel", r_down.text)
+        finally:
+            server.shutdown()
+            server.server_close()
+            manager.shutdown(timeout=2.0)
+            srv_thread.join(timeout=2.0)
+            try:
+                upstream.shutdown()
+                upstream.server_close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

@@ -1,10 +1,17 @@
 import { decryptSecret, encryptSecret, generateRandomState } from "./crypto.ts";
-import { consumeOAuthState, createOAuthState, upsertSocialAccount } from "./db.ts";
+import {
+  consumeOAuthState,
+  createOAuthState,
+  pruneExpiredOAuthStates,
+  upsertSocialAccount,
+} from "./db.ts";
 import { escapeHtml } from "./parser.ts";
+import { resolveRenderBaseUrl } from "./renderer.ts";
 import { sendTelegramMessage } from "./telegram.ts";
-import type { SocialAccountRow, WorkerEnv } from "./types.ts";
+import type { OAuthProvider, SocialAccountRow, WorkerEnv } from "./types.ts";
 
 export const DEFAULT_META_GRAPH_VERSION = "v25.0";
+const OAUTH_STATE_TTL_SECONDS = 900; // 15 menit
 const THREADS_REFRESH_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 export function getMetaGraphVersion(env: WorkerEnv): string {
@@ -47,6 +54,108 @@ function htmlPage(title: string, bodyHtml: string, status = 200): Response {
   });
 }
 
+export interface ParsedOAuthCallbackUrl {
+  provider: OAuthProvider;
+  code: string | null;
+  state: string | null;
+  oauthError: string | null;
+  redirectUri: string;
+}
+
+const OAUTH_URL_PATTERN =
+  /https?:\/\/[^\s<>"']+\/oauth\/(meta|threads)\/callback(?:\?[^\s<>"']*)?/i;
+
+export function resolveOAuthCallbackOrigin(env: WorkerEnv, workerOrigin: string): string {
+  const cleanWorkerOrigin = workerOrigin.replace(/\/+$/, "");
+  const explicit = env.OAUTH_CALLBACK_BASE_URL?.trim();
+  if (explicit) {
+    if (explicit.toLowerCase() === "worker") {
+      return cleanWorkerOrigin;
+    }
+    try {
+      const parsed = new URL(explicit);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        return parsed.origin;
+      }
+    } catch {
+      // fallback ke Render atau workerOrigin
+    }
+  }
+
+  const renderBase = resolveRenderBaseUrl(env);
+  if (renderBase) {
+    try {
+      return new URL(renderBase).origin;
+    } catch {
+      // fallback ke workerOrigin
+    }
+  }
+
+  return cleanWorkerOrigin;
+}
+
+export function resolveAllowedOAuthOrigins(env: WorkerEnv, workerOrigin: string): string[] {
+  const origins = new Set<string>();
+  const cleanWorker = workerOrigin.replace(/\/+$/, "");
+  if (cleanWorker) {
+    origins.add(cleanWorker);
+  }
+  origins.add(resolveOAuthCallbackOrigin(env, workerOrigin));
+  const renderBase = resolveRenderBaseUrl(env);
+  if (renderBase) {
+    try {
+      origins.add(new URL(renderBase).origin);
+    } catch {
+      // abaikan URL tidak valid
+    }
+  }
+  return [...origins];
+}
+
+export function parseOAuthCallbackUrl(
+  rawText: string,
+  expectedOrigin?: string | string[],
+): ParsedOAuthCallbackUrl | null {
+  const match = OAUTH_URL_PATTERN.exec(rawText.trim());
+  if (!match) {
+    return null;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(match[0]);
+  } catch {
+    return null;
+  }
+
+  if (expectedOrigin) {
+    const candidates = Array.isArray(expectedOrigin) ? expectedOrigin : [expectedOrigin];
+    const allowedHosts = new Set<string>();
+    for (const candidate of candidates) {
+      try {
+        allowedHosts.add(new URL(candidate).host.toLowerCase());
+      } catch {
+        // abaikan candidate tidak valid
+      }
+    }
+    if (allowedHosts.size === 0 || !allowedHosts.has(parsed.host.toLowerCase())) {
+      return null;
+    }
+  }
+
+  const provider = match[1].toLowerCase() as OAuthProvider;
+  return {
+    provider,
+    code: parsed.searchParams.get("code")?.trim() || null,
+    state: parsed.searchParams.get("state")?.trim() || null,
+    oauthError:
+      parsed.searchParams.get("error_description")?.trim() ||
+      parsed.searchParams.get("error")?.trim() ||
+      null,
+    redirectUri: `${parsed.origin}${parsed.pathname}`,
+  };
+}
+
 export async function createMetaOAuthLink(
   env: WorkerEnv,
   workerOrigin: string,
@@ -57,10 +166,18 @@ export async function createMetaOAuthLink(
   if (!appId) {
     throw new Error("Secret META_APP_ID belum diatur di Cloudflare Worker.");
   }
+  await pruneExpiredOAuthStates(env.DB);
   const state = generateRandomState();
-  await createOAuthState(env.DB, { state, provider: "meta", userId, chatId, ttlSeconds: 600 });
+  await createOAuthState(env.DB, {
+    state,
+    provider: "meta",
+    userId,
+    chatId,
+    ttlSeconds: OAUTH_STATE_TTL_SECONDS,
+  });
   const version = getMetaGraphVersion(env);
-  const redirectUri = `${workerOrigin.replace(/\/+$/, "")}/oauth/meta/callback`;
+  const callbackOrigin = resolveOAuthCallbackOrigin(env, workerOrigin);
+  const redirectUri = `${callbackOrigin}/oauth/meta/callback`;
   const scopes = [
     "pages_show_list",
     "pages_read_engagement",
@@ -88,9 +205,17 @@ export async function createThreadsOAuthLink(
   if (!appId) {
     throw new Error("Secret THREADS_APP_ID belum diatur di Cloudflare Worker.");
   }
+  await pruneExpiredOAuthStates(env.DB);
   const state = generateRandomState();
-  await createOAuthState(env.DB, { state, provider: "threads", userId, chatId, ttlSeconds: 600 });
-  const redirectUri = `${workerOrigin.replace(/\/+$/, "")}/oauth/threads/callback`;
+  await createOAuthState(env.DB, {
+    state,
+    provider: "threads",
+    userId,
+    chatId,
+    ttlSeconds: OAUTH_STATE_TTL_SECONDS,
+  });
+  const callbackOrigin = resolveOAuthCallbackOrigin(env, workerOrigin);
+  const redirectUri = `${callbackOrigin}/oauth/threads/callback`;
   const scopes = ["threads_basic", "threads_content_publish"].join(",");
 
   const authUrl = new URL("https://threads.net/oauth/authorize");
@@ -112,32 +237,68 @@ interface MetaAccountsPage {
   };
 }
 
-export async function handleMetaOAuthCallback(request: Request, env: WorkerEnv): Promise<Response> {
-  const url = new URL(request.url);
-  const oauthError = url.searchParams.get("error_description") || url.searchParams.get("error");
-  if (oauthError) {
-    return htmlPage("Otorisasi Meta Dibatalkan", `<p>Detail: <code>${escapeHtml(oauthError)}</code></p>`, 400);
+export interface OAuthExchangeResult {
+  ok: boolean;
+  statusCode: number;
+  title: string;
+  chatId?: string;
+  summaryLines?: string[];
+  error?: string;
+}
+
+export async function completeMetaOAuthFromParams(
+  env: WorkerEnv,
+  params: {
+    code: string | null;
+    state: string | null;
+    oauthError?: string | null;
+    redirectUri: string;
+    expectedUserId?: string;
+    notifyTelegram?: boolean;
+  },
+): Promise<OAuthExchangeResult> {
+  if (params.oauthError) {
+    return {
+      ok: false,
+      statusCode: 400,
+      title: "Otorisasi Meta Dibatalkan",
+      error: params.oauthError,
+    };
   }
 
-  const code = url.searchParams.get("code")?.trim();
-  const state = url.searchParams.get("state")?.trim();
-  if (!code || !state) {
-    return htmlPage("Parameter OAuth Tidak Lengkap", "<p>Parameter <code>code</code> atau <code>state</code> hilang.</p>", 400);
+  if (!params.code || !params.state) {
+    return {
+      ok: false,
+      statusCode: 400,
+      title: "Parameter OAuth Tidak Lengkap",
+      error: "Parameter code atau state hilang dari URL callback.",
+    };
   }
 
-  const stateRow = await consumeOAuthState(env.DB, state, "meta");
+  const stateRow = await consumeOAuthState(env.DB, params.state, "meta", params.expectedUserId);
   if (!stateRow) {
-    return htmlPage("Sesi OAuth Kedaluwarsa", "<p>State OAuth tidak valid atau sudah habis masa berlaku. Jalankan ulang <code>/connect</code> di Telegram.</p>", 400);
+    return {
+      ok: false,
+      statusCode: 400,
+      title: "Sesi OAuth Kedaluwarsa",
+      error:
+        "State OAuth tidak valid, sudah dipakai, atau kedaluwarsa (>15 menit). Jalankan ulang /connect di Telegram.",
+    };
   }
 
   const appId = env.META_APP_ID?.trim();
   const appSecret = env.META_APP_SECRET?.trim();
   if (!appId || !appSecret) {
-    return htmlPage("Konfigurasi Belum Lengkap", "<p><code>META_APP_ID</code> atau <code>META_APP_SECRET</code> belum diatur.</p>", 500);
+    return {
+      ok: false,
+      statusCode: 500,
+      title: "Konfigurasi Belum Lengkap",
+      chatId: stateRow.chat_id,
+      error: "META_APP_ID atau META_APP_SECRET belum diatur di Cloudflare Worker.",
+    };
   }
 
   const version = getMetaGraphVersion(env);
-  const redirectUri = `${url.origin}/oauth/meta/callback`;
 
   try {
     const encKey = getEncryptionKey(env);
@@ -146,8 +307,8 @@ export async function handleMetaOAuthCallback(request: Request, env: WorkerEnv):
     const tokenUrl = new URL(`https://graph.facebook.com/${version}/oauth/access_token`);
     tokenUrl.searchParams.set("client_id", appId);
     tokenUrl.searchParams.set("client_secret", appSecret);
-    tokenUrl.searchParams.set("redirect_uri", redirectUri);
-    tokenUrl.searchParams.set("code", code);
+    tokenUrl.searchParams.set("redirect_uri", params.redirectUri);
+    tokenUrl.searchParams.set("code", params.code);
 
     const shortResp = await fetch(tokenUrl.toString());
     const shortData = (await shortResp.json()) as {
@@ -201,7 +362,6 @@ export async function handleMetaOAuthCallback(request: Request, env: WorkerEnv):
       );
     }
 
-    // Prioritaskan Page yang punya Instagram Business Account tertaut
     const chosenPage = pages.find((p) => p.instagram_business_account?.id) ?? pages[0];
     if (!chosenPage.access_token) {
       throw new Error("Page Access Token tidak dikembalikan oleh Meta.");
@@ -239,54 +399,93 @@ export async function handleMetaOAuthCallback(request: Request, env: WorkerEnv):
       );
     }
 
-    await sendTelegramMessage(
-      env.TELEGRAM_BOT_TOKEN,
-      stateRow.chat_id,
-      `✅ <b>Akun Meta berhasil dihubungkan!</b>\n\n${connectedSummary.join("\n")}\n\nCek status lengkap kapan saja lewat /accounts.`,
-      "HTML",
-    );
+    if (params.notifyTelegram !== false) {
+      await sendTelegramMessage(
+        env.TELEGRAM_BOT_TOKEN,
+        stateRow.chat_id,
+        `✅ <b>Akun Meta berhasil dihubungkan!</b>\n\n${connectedSummary.join("\n")}\n\nCek status lengkap kapan saja lewat /accounts.`,
+        "HTML",
+      );
+    }
 
-    return htmlPage(
-      "Koneksi Meta Berhasil",
-      `<p>Akun berhasil terhubung ke bot <b>Posting Misi</b>.</p><p>${connectedSummary.join("<br/>")}</p><p>Anda bisa menutup halaman ini dan kembali ke Telegram.</p>`,
-    );
+    return {
+      ok: true,
+      statusCode: 200,
+      title: "Koneksi Meta Berhasil",
+      chatId: stateRow.chat_id,
+      summaryLines: connectedSummary,
+    };
   } catch (error) {
     const errMsg = error instanceof Error ? error.message : String(error);
-    await sendTelegramMessage(
-      env.TELEGRAM_BOT_TOKEN,
-      stateRow.chat_id,
-      `❌ <b>Gagal menghubungkan Meta:</b>\n<code>${escapeHtml(errMsg.slice(0, 500))}</code>`,
-      "HTML",
-    );
-    return htmlPage("Koneksi Meta Gagal", `<p><code>${escapeHtml(errMsg)}</code></p>`, 500);
+    if (params.notifyTelegram !== false) {
+      await sendTelegramMessage(
+        env.TELEGRAM_BOT_TOKEN,
+        stateRow.chat_id,
+        `❌ <b>Gagal menghubungkan Meta:</b>\n<code>${escapeHtml(errMsg.slice(0, 500))}</code>`,
+        "HTML",
+      );
+    }
+    return {
+      ok: false,
+      statusCode: 500,
+      title: "Koneksi Meta Gagal",
+      chatId: stateRow.chat_id,
+      error: errMsg,
+    };
   }
 }
 
-export async function handleThreadsOAuthCallback(request: Request, env: WorkerEnv): Promise<Response> {
-  const url = new URL(request.url);
-  const oauthError = url.searchParams.get("error_description") || url.searchParams.get("error");
-  if (oauthError) {
-    return htmlPage("Otorisasi Threads Dibatalkan", `<p>Detail: <code>${escapeHtml(oauthError)}</code></p>`, 400);
+export async function completeThreadsOAuthFromParams(
+  env: WorkerEnv,
+  params: {
+    code: string | null;
+    state: string | null;
+    oauthError?: string | null;
+    redirectUri: string;
+    expectedUserId?: string;
+    notifyTelegram?: boolean;
+  },
+): Promise<OAuthExchangeResult> {
+  if (params.oauthError) {
+    return {
+      ok: false,
+      statusCode: 400,
+      title: "Otorisasi Threads Dibatalkan",
+      error: params.oauthError,
+    };
   }
 
-  const code = url.searchParams.get("code")?.trim();
-  const state = url.searchParams.get("state")?.trim();
-  if (!code || !state) {
-    return htmlPage("Parameter OAuth Tidak Lengkap", "<p>Parameter <code>code</code> atau <code>state</code> hilang.</p>", 400);
+  if (!params.code || !params.state) {
+    return {
+      ok: false,
+      statusCode: 400,
+      title: "Parameter OAuth Tidak Lengkap",
+      error: "Parameter code atau state hilang dari URL callback.",
+    };
   }
 
-  const stateRow = await consumeOAuthState(env.DB, state, "threads");
+  const stateRow = await consumeOAuthState(env.DB, params.state, "threads", params.expectedUserId);
   if (!stateRow) {
-    return htmlPage("Sesi OAuth Kedaluwarsa", "<p>State OAuth tidak valid atau kedaluwarsa. Jalankan ulang <code>/connect</code> di Telegram.</p>", 400);
+    return {
+      ok: false,
+      statusCode: 400,
+      title: "Sesi OAuth Kedaluwarsa",
+      error:
+        "State OAuth tidak valid, sudah dipakai, atau kedaluwarsa (>15 menit). Jalankan ulang /connect di Telegram.",
+    };
   }
 
   const appId = env.THREADS_APP_ID?.trim();
   const appSecret = env.THREADS_APP_SECRET?.trim();
   if (!appId || !appSecret) {
-    return htmlPage("Konfigurasi Belum Lengkap", "<p><code>THREADS_APP_ID</code> atau <code>THREADS_APP_SECRET</code> belum diatur.</p>", 500);
+    return {
+      ok: false,
+      statusCode: 500,
+      title: "Konfigurasi Belum Lengkap",
+      chatId: stateRow.chat_id,
+      error: "THREADS_APP_ID atau THREADS_APP_SECRET belum diatur di Cloudflare Worker.",
+    };
   }
-
-  const redirectUri = `${url.origin}/oauth/threads/callback`;
 
   try {
     const encKey = getEncryptionKey(env);
@@ -296,8 +495,8 @@ export async function handleThreadsOAuthCallback(request: Request, env: WorkerEn
     form.set("client_id", appId);
     form.set("client_secret", appSecret);
     form.set("grant_type", "authorization_code");
-    form.set("redirect_uri", redirectUri);
-    form.set("code", code);
+    form.set("redirect_uri", params.redirectUri);
+    form.set("code", params.code);
 
     const shortResp = await fetch("https://graph.threads.net/oauth/access_token", {
       method: "POST",
@@ -312,7 +511,9 @@ export async function handleThreadsOAuthCallback(request: Request, env: WorkerEn
     };
     if (!shortResp.ok || !shortData.access_token) {
       throw new Error(
-        shortData.error_message ?? shortData.error?.message ?? `HTTP ${shortResp.status} saat tukar code Threads`,
+        shortData.error_message ??
+          shortData.error?.message ??
+          `HTTP ${shortResp.status} saat tukar code Threads`,
       );
     }
 
@@ -363,27 +564,89 @@ export async function handleThreadsOAuthCallback(request: Request, env: WorkerEn
       expiresAt,
     });
 
-    await sendTelegramMessage(
-      env.TELEGRAM_BOT_TOKEN,
-      stateRow.chat_id,
-      `✅ <b>Akun Threads berhasil dihubungkan!</b>\n\n🧵 Threads: <b>${escapeHtml(threadsDisplay)}</b>\n\nCek status lengkap kapan saja lewat /accounts.`,
-      "HTML",
-    );
+    const summaryLine = `🧵 Threads: <b>${escapeHtml(threadsDisplay)}</b>`;
+    if (params.notifyTelegram !== false) {
+      await sendTelegramMessage(
+        env.TELEGRAM_BOT_TOKEN,
+        stateRow.chat_id,
+        `✅ <b>Akun Threads berhasil dihubungkan!</b>\n\n${summaryLine}\n\nCek status lengkap kapan saja lewat /accounts.`,
+        "HTML",
+      );
+    }
 
-    return htmlPage(
-      "Koneksi Threads Berhasil",
-      `<p>Akun <b>${escapeHtml(threadsDisplay)}</b> berhasil terhubung ke bot <b>Posting Misi</b>.</p><p>Anda bisa menutup halaman ini dan kembali ke Telegram.</p>`,
-    );
+    return {
+      ok: true,
+      statusCode: 200,
+      title: "Koneksi Threads Berhasil",
+      chatId: stateRow.chat_id,
+      summaryLines: [summaryLine],
+    };
   } catch (error) {
     const errMsg = error instanceof Error ? error.message : String(error);
-    await sendTelegramMessage(
-      env.TELEGRAM_BOT_TOKEN,
-      stateRow.chat_id,
-      `❌ <b>Gagal menghubungkan Threads:</b>\n<code>${escapeHtml(errMsg.slice(0, 500))}</code>`,
-      "HTML",
-    );
-    return htmlPage("Koneksi Threads Gagal", `<p><code>${escapeHtml(errMsg)}</code></p>`, 500);
+    if (params.notifyTelegram !== false) {
+      await sendTelegramMessage(
+        env.TELEGRAM_BOT_TOKEN,
+        stateRow.chat_id,
+        `❌ <b>Gagal menghubungkan Threads:</b>\n<code>${escapeHtml(errMsg.slice(0, 500))}</code>`,
+        "HTML",
+      );
+    }
+    return {
+      ok: false,
+      statusCode: 500,
+      title: "Koneksi Threads Gagal",
+      chatId: stateRow.chat_id,
+      error: errMsg,
+    };
   }
+}
+
+export async function handleMetaOAuthCallback(request: Request, env: WorkerEnv): Promise<Response> {
+  const url = new URL(request.url);
+  const callbackOrigin = resolveOAuthCallbackOrigin(env, url.origin);
+  const result = await completeMetaOAuthFromParams(env, {
+    code: url.searchParams.get("code")?.trim() || null,
+    state: url.searchParams.get("state")?.trim() || null,
+    oauthError: url.searchParams.get("error_description") || url.searchParams.get("error"),
+    redirectUri: `${callbackOrigin}/oauth/meta/callback`,
+    notifyTelegram: true,
+  });
+
+  if (result.ok) {
+    return htmlPage(
+      result.title,
+      `<p>Akun berhasil terhubung ke bot <b>Posting Misi</b>.</p><p>${(result.summaryLines ?? []).join("<br/>")}</p><p>Anda bisa menutup halaman ini dan kembali ke Telegram.</p>`,
+    );
+  }
+  return htmlPage(
+    result.title,
+    `<p><code>${escapeHtml(result.error ?? "Terjadi kesalahan.")}</code></p>`,
+    result.statusCode,
+  );
+}
+
+export async function handleThreadsOAuthCallback(request: Request, env: WorkerEnv): Promise<Response> {
+  const url = new URL(request.url);
+  const callbackOrigin = resolveOAuthCallbackOrigin(env, url.origin);
+  const result = await completeThreadsOAuthFromParams(env, {
+    code: url.searchParams.get("code")?.trim() || null,
+    state: url.searchParams.get("state")?.trim() || null,
+    oauthError: url.searchParams.get("error_description") || url.searchParams.get("error"),
+    redirectUri: `${callbackOrigin}/oauth/threads/callback`,
+    notifyTelegram: true,
+  });
+
+  if (result.ok) {
+    return htmlPage(
+      result.title,
+      `<p>Akun berhasil terhubung ke bot <b>Posting Misi</b>.</p><p>${(result.summaryLines ?? []).join("<br/>")}</p><p>Anda bisa menutup halaman ini dan kembali ke Telegram.</p>`,
+    );
+  }
+  return htmlPage(
+    result.title,
+    `<p><code>${escapeHtml(result.error ?? "Terjadi kesalahan.")}</code></p>`,
+    result.statusCode,
+  );
 }
 
 export async function ensureFreshThreadsToken(
