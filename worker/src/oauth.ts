@@ -182,6 +182,7 @@ export async function createMetaOAuthLink(
     "pages_show_list",
     "pages_read_engagement",
     "pages_manage_posts",
+    "business_management",
     "instagram_basic",
     "instagram_content_publish",
   ].join(",");
@@ -191,6 +192,7 @@ export async function createMetaOAuthLink(
   authUrl.searchParams.set("redirect_uri", redirectUri);
   authUrl.searchParams.set("state", state);
   authUrl.searchParams.set("scope", scopes);
+  authUrl.searchParams.set("auth_type", "rerequest");
   authUrl.searchParams.set("response_type", "code");
   return authUrl.toString();
 }
@@ -342,8 +344,9 @@ export async function completeMetaOAuthFromParams(
     ).toISOString();
 
     // 3. Ambil daftar Facebook Page & Instagram Business Account tertaut
+    const pageFields = "id,name,access_token,instagram_business_account{id,username}";
     const accountsUrl = new URL(`https://graph.facebook.com/${version}/me/accounts`);
-    accountsUrl.searchParams.set("fields", "id,name,access_token,instagram_business_account{id,username}");
+    accountsUrl.searchParams.set("fields", pageFields);
     accountsUrl.searchParams.set("access_token", longUserToken);
 
     const accountsResp = await fetch(accountsUrl.toString());
@@ -355,10 +358,53 @@ export async function completeMetaOAuthFromParams(
       throw new Error(accountsData.error?.message ?? `HTTP ${accountsResp.status} saat membaca /me/accounts`);
     }
 
-    const pages = accountsData.data;
+    let pages: MetaAccountsPage[] = accountsData.data;
+
+    // Fallback: cek halaman di dalam Meta Business Portfolio (owned_pages / client_pages)
     if (pages.length === 0) {
+      const bizUrl = new URL(`https://graph.facebook.com/${version}/me/businesses`);
+      bizUrl.searchParams.set("fields", `id,name,owned_pages{${pageFields}},client_pages{${pageFields}}`);
+      bizUrl.searchParams.set("access_token", longUserToken);
+      const bizResp = await fetch(bizUrl.toString());
+      if (bizResp.ok) {
+        const bizData = (await bizResp.json()) as {
+          data?: Array<{
+            owned_pages?: { data?: MetaAccountsPage[] };
+            client_pages?: { data?: MetaAccountsPage[] };
+          }>;
+        };
+        const collected: MetaAccountsPage[] = [];
+        for (const biz of bizData.data ?? []) {
+          for (const p of biz.owned_pages?.data ?? []) collected.push(p);
+          for (const p of biz.client_pages?.data ?? []) collected.push(p);
+        }
+        pages = collected;
+      }
+    }
+
+    if (pages.length === 0) {
+      let grantedInfo = "";
+      try {
+        const permUrl = new URL(`https://graph.facebook.com/${version}/me/permissions`);
+        permUrl.searchParams.set("access_token", longUserToken);
+        const permResp = await fetch(permUrl.toString());
+        if (permResp.ok) {
+          const permData = (await permResp.json()) as {
+            data?: Array<{ permission: string; status: string }>;
+          };
+          const granted = (permData.data ?? [])
+            .filter((p) => p.status === "granted")
+            .map((p) => p.permission);
+          if (granted.length > 0) {
+            grantedInfo = ` (Izin aktif: ${granted.join(", ")})`;
+          }
+        }
+      } catch {
+        // abaikan jika diagnostik gagal
+      }
       throw new Error(
-        "Tidak ditemukan Facebook Page di akun ini. Pastikan Anda sudah membuat Facebook Page dan mencentangnya saat login OAuth.",
+        "Tidak ditemukan Facebook Page di akun ini. Saat login Facebook, klik 'Edit pengaturan sebelumnya / Edit Access' dan pastikan Facebook Page baru Anda sudah dicentang (atau hapus aplikasi 'Posting Misi Automation' di facebook.com/settings?tab=business_tools lalu ulangi /connect)." +
+          grantedInfo,
       );
     }
 
