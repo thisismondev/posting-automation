@@ -1,4 +1,10 @@
-import { decryptSecret, encryptSecret, generateRandomState } from "./crypto.ts";
+import {
+  computePkceCodeChallenge,
+  decryptSecret,
+  encryptSecret,
+  generatePkceCodeVerifier,
+  generateRandomState,
+} from "./crypto.ts";
 import {
   consumeOAuthState,
   createOAuthState,
@@ -8,15 +14,46 @@ import {
 import { escapeHtml } from "./parser.ts";
 import { resolveRenderBaseUrl } from "./renderer.ts";
 import { sendTelegramMessage } from "./telegram.ts";
-import type { OAuthProvider, SocialAccountRow, WorkerEnv } from "./types.ts";
+import type { OAuthProvider, SocialAccountRow, TikTokPostMode, WorkerEnv } from "./types.ts";
 
 export const DEFAULT_META_GRAPH_VERSION = "v25.0";
 const OAUTH_STATE_TTL_SECONDS = 900; // 15 menit
 const THREADS_REFRESH_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const TIKTOK_REFRESH_BUFFER_MS = 5 * 60 * 1000; // refresh bila sisa < 5 menit
 
 export function getMetaGraphVersion(env: WorkerEnv): string {
   const raw = env.META_GRAPH_VERSION?.trim();
   return raw && /^v\d+\.\d+$/.test(raw) ? raw : DEFAULT_META_GRAPH_VERSION;
+}
+
+export function getTikTokPostMode(env: WorkerEnv): TikTokPostMode {
+  const raw = env.TIKTOK_POST_MODE?.trim().toLowerCase();
+  return raw === "direct" ? "direct" : "inbox";
+}
+
+export function getTikTokPrivacyLevel(env: WorkerEnv): string {
+  const raw = env.TIKTOK_PRIVACY_LEVEL?.trim().toUpperCase();
+  const allowed = new Set([
+    "PUBLIC_TO_EVERYONE",
+    "MUTUAL_FOLLOW_FRIENDS",
+    "FOLLOWER_OF_CREATOR",
+    "SELF_ONLY",
+  ]);
+  return raw && allowed.has(raw) ? raw : "SELF_ONLY";
+}
+
+export function getTikTokScopes(env: WorkerEnv): string {
+  const custom = env.TIKTOK_SCOPES?.trim();
+  if (custom) {
+    return custom
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join(",");
+  }
+  return getTikTokPostMode(env) === "direct"
+    ? "user.info.basic,user.info.profile,video.publish,video.upload"
+    : "user.info.basic,video.upload";
 }
 
 function getEncryptionKey(env: WorkerEnv): string {
@@ -63,7 +100,7 @@ export interface ParsedOAuthCallbackUrl {
 }
 
 const OAUTH_URL_PATTERN =
-  /https?:\/\/[^\s<>"']+\/oauth\/(meta|threads)\/callback(?:\?[^\s<>"']*)?/i;
+  /https?:\/\/[^\s<>"']+\/oauth\/(meta|threads|tiktok)\/callback(?:\?[^\s<>"']*)?/i;
 
 export function resolveOAuthCallbackOrigin(env: WorkerEnv, workerOrigin: string): string {
   const cleanWorkerOrigin = workerOrigin.replace(/\/+$/, "");
@@ -743,11 +780,367 @@ export async function ensureFreshThreadsToken(
   return { accessToken: data.access_token, refreshed: true, expiresAt: nextExpiresAt };
 }
 
-export function handleMetaComplianceCallback(kind: "deauthorize" | "data-deletion"): Response {
+export async function createTikTokOAuthLink(
+  env: WorkerEnv,
+  workerOrigin: string,
+  userId: string,
+  chatId: string,
+): Promise<string> {
+  const clientKey = env.TIKTOK_CLIENT_KEY?.trim();
+  if (!clientKey) {
+    throw new Error("Secret TIKTOK_CLIENT_KEY belum diatur di Cloudflare Worker.");
+  }
+  await pruneExpiredOAuthStates(env.DB);
+  const state = generateRandomState();
+  const codeVerifier = generatePkceCodeVerifier();
+  const codeChallenge = await computePkceCodeChallenge(codeVerifier);
+  await createOAuthState(env.DB, {
+    state,
+    provider: "tiktok",
+    userId,
+    chatId,
+    ttlSeconds: OAUTH_STATE_TTL_SECONDS,
+    codeVerifier,
+  });
+
+  const callbackOrigin = resolveOAuthCallbackOrigin(env, workerOrigin);
+  const redirectUri = `${callbackOrigin}/oauth/tiktok/callback`;
+  const scopes = getTikTokScopes(env);
+
+  const authUrl = new URL("https://www.tiktok.com/v2/auth/authorize/");
+  authUrl.searchParams.set("client_key", clientKey);
+  authUrl.searchParams.set("redirect_uri", redirectUri);
+  authUrl.searchParams.set("response_type", "code");
+  authUrl.searchParams.set("scope", scopes);
+  authUrl.searchParams.set("state", state);
+  authUrl.searchParams.set("code_challenge", codeChallenge);
+  authUrl.searchParams.set("code_challenge_method", "S256");
+  return authUrl.toString();
+}
+
+interface TikTokTokenResponse {
+  access_token?: string;
+  expires_in?: number;
+  refresh_token?: string;
+  refresh_expires_in?: number;
+  open_id?: string;
+  scope?: string;
+  error?: string;
+  error_description?: string;
+}
+
+export async function completeTikTokOAuthFromParams(
+  env: WorkerEnv,
+  params: {
+    code: string | null;
+    state: string | null;
+    oauthError?: string | null;
+    redirectUri: string;
+    expectedUserId?: string;
+    notifyTelegram?: boolean;
+  },
+): Promise<OAuthExchangeResult> {
+  if (params.oauthError) {
+    return {
+      ok: false,
+      statusCode: 400,
+      title: "Otorisasi TikTok Dibatalkan",
+      error: params.oauthError,
+    };
+  }
+
+  if (!params.code || !params.state) {
+    return {
+      ok: false,
+      statusCode: 400,
+      title: "Parameter OAuth Tidak Lengkap",
+      error: "Parameter code atau state hilang dari URL callback.",
+    };
+  }
+
+  const stateRow = await consumeOAuthState(env.DB, params.state, "tiktok", params.expectedUserId);
+  if (!stateRow) {
+    return {
+      ok: false,
+      statusCode: 400,
+      title: "Sesi OAuth Kedaluwarsa",
+      error:
+        "State OAuth TikTok tidak valid, sudah dipakai, atau kedaluwarsa (>15 menit). Jalankan ulang /connect di Telegram.",
+    };
+  }
+
+  const clientKey = env.TIKTOK_CLIENT_KEY?.trim();
+  const clientSecret = env.TIKTOK_CLIENT_SECRET?.trim();
+  if (!clientKey || !clientSecret) {
+    return {
+      ok: false,
+      statusCode: 500,
+      title: "Konfigurasi Belum Lengkap",
+      chatId: stateRow.chat_id,
+      error: "TIKTOK_CLIENT_KEY atau TIKTOK_CLIENT_SECRET belum diatur di Cloudflare Worker.",
+    };
+  }
+
+  try {
+    const encKey = getEncryptionKey(env);
+
+    // 1. Tukar authorization code (+ PKCE code_verifier) -> access_token & refresh_token
+    const form = new URLSearchParams();
+    form.set("client_key", clientKey);
+    form.set("client_secret", clientSecret);
+    form.set("code", params.code);
+    form.set("grant_type", "authorization_code");
+    form.set("redirect_uri", params.redirectUri);
+    if (stateRow.code_verifier) {
+      form.set("code_verifier", stateRow.code_verifier);
+    }
+
+    const tokenResp = await fetch("https://open.tiktokapis.com/v2/oauth/token/", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: form.toString(),
+    });
+    const tokenData = (await tokenResp.json()) as TikTokTokenResponse;
+    if (!tokenResp.ok || !tokenData.access_token || tokenData.error) {
+      throw new Error(
+        tokenData.error_description ??
+          tokenData.error ??
+          `HTTP ${tokenResp.status} saat tukar code TikTok`,
+      );
+    }
+
+    const accessToken = tokenData.access_token;
+    const refreshToken = tokenData.refresh_token?.trim() || null;
+    const openId = tokenData.open_id?.trim() || "";
+    const expiresAt = new Date(
+      Date.now() + (tokenData.expires_in ?? 24 * 60 * 60) * 1000,
+    ).toISOString();
+    const refreshExpiresAt = refreshToken
+      ? new Date(
+          Date.now() + (tokenData.refresh_expires_in ?? 365 * 24 * 60 * 60) * 1000,
+        ).toISOString()
+      : null;
+
+    // 2. Ambil profil dasar TikTok (coba dengan username, fallback ke display_name saja)
+    let accountId = openId;
+    let accountName = openId || "TikTok Account";
+    const grantedScopes = (tokenData.scope ?? "").toLowerCase();
+    const fields = grantedScopes.includes("user.info.profile")
+      ? "open_id,display_name,username"
+      : "open_id,display_name";
+
+    try {
+      const meUrl = new URL("https://open.tiktokapis.com/v2/user/info/");
+      meUrl.searchParams.set("fields", fields);
+      const meResp = await fetch(meUrl.toString(), {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (meResp.ok) {
+        const meJson = (await meResp.json()) as {
+          data?: { user?: { open_id?: string; display_name?: string; username?: string } };
+        };
+        const user = meJson.data?.user;
+        if (user?.open_id) {
+          accountId = user.open_id;
+        }
+        if (user?.username) {
+          accountName = `@${user.username.replace(/^@+/, "")}`;
+        } else if (user?.display_name) {
+          accountName = user.display_name;
+        }
+      }
+    } catch {
+      // Gunakan open_id fallback bila /v2/user/info/ gagal sementara
+    }
+
+    if (!accountId) {
+      throw new Error("TikTok tidak mengembalikan open_id pengguna.");
+    }
+
+    const accessTokenEnc = await encryptSecret(accessToken, encKey);
+    const refreshTokenEnc = refreshToken ? await encryptSecret(refreshToken, encKey) : null;
+
+    await upsertSocialAccount(env.DB, {
+      provider: "tiktok",
+      accountId,
+      accountName,
+      accessTokenEnc,
+      expiresAt,
+      refreshTokenEnc,
+      refreshExpiresAt,
+    });
+
+    const modeLabel =
+      getTikTokPostMode(env) === "direct" ? "Direct Post" : "Inbox / Draft";
+    const summaryLine = `🎵 TikTok: <b>${escapeHtml(accountName)}</b> <i>(Mode: ${modeLabel})</i>`;
+    if (params.notifyTelegram !== false) {
+      await sendTelegramMessage(
+        env.TELEGRAM_BOT_TOKEN,
+        stateRow.chat_id,
+        `✅ <b>Akun TikTok berhasil dihubungkan!</b>\n\n${summaryLine}\n\nCek status lengkap kapan saja lewat /accounts.`,
+        "HTML",
+      );
+    }
+
+    return {
+      ok: true,
+      statusCode: 200,
+      title: "Koneksi TikTok Berhasil",
+      chatId: stateRow.chat_id,
+      summaryLines: [summaryLine],
+    };
+  } catch (error) {
+    const errMsg = error instanceof Error ? error.message : String(error);
+    if (params.notifyTelegram !== false) {
+      await sendTelegramMessage(
+        env.TELEGRAM_BOT_TOKEN,
+        stateRow.chat_id,
+        `❌ <b>Gagal menghubungkan TikTok:</b>\n<code>${escapeHtml(errMsg.slice(0, 500))}</code>`,
+        "HTML",
+      );
+    }
+    return {
+      ok: false,
+      statusCode: 500,
+      title: "Koneksi TikTok Gagal",
+      chatId: stateRow.chat_id,
+      error: errMsg,
+    };
+  }
+}
+
+export async function handleTikTokOAuthCallback(request: Request, env: WorkerEnv): Promise<Response> {
+  const url = new URL(request.url);
+  const callbackOrigin = resolveOAuthCallbackOrigin(env, url.origin);
+  const result = await completeTikTokOAuthFromParams(env, {
+    code: url.searchParams.get("code")?.trim() || null,
+    state: url.searchParams.get("state")?.trim() || null,
+    oauthError: url.searchParams.get("error_description") || url.searchParams.get("error"),
+    redirectUri: `${callbackOrigin}/oauth/tiktok/callback`,
+    notifyTelegram: true,
+  });
+
+  if (result.ok) {
+    return htmlPage(
+      result.title,
+      `<p>Akun berhasil terhubung ke bot <b>Posting Misi</b>.</p><p>${(result.summaryLines ?? []).join("<br/>")}</p><p>Anda bisa menutup halaman ini dan kembali ke Telegram.</p>`,
+    );
+  }
+  return htmlPage(
+    result.title,
+    `<p><code>${escapeHtml(result.error ?? "Terjadi kesalahan.")}</code></p>`,
+    result.statusCode,
+  );
+}
+
+export async function ensureFreshTikTokToken(
+  env: WorkerEnv,
+  account: SocialAccountRow,
+  force = false,
+): Promise<{
+  accessToken: string;
+  refreshed: boolean;
+  expiresAt: string | null;
+  refreshExpiresAt: string | null;
+}> {
+  const encKey = getEncryptionKey(env);
+  const currentAccessToken = await decryptSecret(account.access_token_enc, encKey);
+
+  const expMs = account.expires_at ? Date.parse(account.expires_at) : Number.NaN;
+  const needsRefresh =
+    force || !Number.isFinite(expMs) || expMs - Date.now() <= TIKTOK_REFRESH_BUFFER_MS;
+
+  if (!needsRefresh) {
+    return {
+      accessToken: currentAccessToken,
+      refreshed: false,
+      expiresAt: account.expires_at,
+      refreshExpiresAt: account.refresh_expires_at ?? null,
+    };
+  }
+
+  if (!account.refresh_token_enc) {
+    if (force || !Number.isFinite(expMs) || expMs <= Date.now()) {
+      throw new Error("Refresh token TikTok tidak tersedia. Jalankan /connect untuk login ulang.");
+    }
+    return {
+      accessToken: currentAccessToken,
+      refreshed: false,
+      expiresAt: account.expires_at,
+      refreshExpiresAt: null,
+    };
+  }
+
+  const clientKey = env.TIKTOK_CLIENT_KEY?.trim();
+  const clientSecret = env.TIKTOK_CLIENT_SECRET?.trim();
+  if (!clientKey || !clientSecret) {
+    throw new Error("Secret TIKTOK_CLIENT_KEY atau TIKTOK_CLIENT_SECRET belum diatur di Worker.");
+  }
+
+  const currentRefreshToken = await decryptSecret(account.refresh_token_enc, encKey);
+  const form = new URLSearchParams();
+  form.set("client_key", clientKey);
+  form.set("client_secret", clientSecret);
+  form.set("grant_type", "refresh_token");
+  form.set("refresh_token", currentRefreshToken);
+
+  const resp = await fetch("https://open.tiktokapis.com/v2/oauth/token/", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: form.toString(),
+  });
+  const data = (await resp.json()) as TikTokTokenResponse;
+  if (!resp.ok || !data.access_token || data.error) {
+    throw new Error(
+      data.error_description ??
+        data.error ??
+        `Gagal refresh token TikTok (HTTP ${resp.status}). Jalankan /connect ulang.`,
+    );
+  }
+
+  const nextExpiresAt = new Date(
+    Date.now() + (data.expires_in ?? 24 * 60 * 60) * 1000,
+  ).toISOString();
+  const rotatedRefresh = data.refresh_token?.trim() || currentRefreshToken;
+  const nextRefreshExpiresAt = data.refresh_expires_in
+    ? new Date(Date.now() + data.refresh_expires_in * 1000).toISOString()
+    : (account.refresh_expires_at ?? null);
+
+  const nextAccessEnc = await encryptSecret(data.access_token, encKey);
+  const nextRefreshEnc = await encryptSecret(rotatedRefresh, encKey);
+
+  // Simpan segera kedua token hasil rotasi ke D1
+  await upsertSocialAccount(env.DB, {
+    provider: "tiktok",
+    accountId: data.open_id?.trim() || account.account_id,
+    accountName: account.account_name,
+    accessTokenEnc: nextAccessEnc,
+    expiresAt: nextExpiresAt,
+    refreshTokenEnc: nextRefreshEnc,
+    refreshExpiresAt: nextRefreshExpiresAt,
+  });
+
+  return {
+    accessToken: data.access_token,
+    refreshed: true,
+    expiresAt: nextExpiresAt,
+    refreshExpiresAt: nextRefreshExpiresAt,
+  };
+}
+
+export function handleMetaComplianceCallback(
+  kind: "deauthorize" | "data-deletion",
+  origin?: string,
+): Response {
   const confirmationCode = crypto.randomUUID().slice(0, 12);
+  const statusUrl =
+    kind === "data-deletion" && origin
+      ? `${origin.replace(/\/+$/, "")}/data-deletion?code=${confirmationCode}`
+      : undefined;
   return Response.json({
     ok: true,
     type: kind,
+    ...(statusUrl ? { url: statusUrl } : {}),
     confirmation_code: confirmationCode,
     message:
       kind === "deauthorize"

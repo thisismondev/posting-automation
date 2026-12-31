@@ -32,6 +32,8 @@ export default defineConfig({
       META_APP_SECRET: bindings.secret(),
       THREADS_APP_ID: bindings.secret(),
       THREADS_APP_SECRET: bindings.secret(),
+      TIKTOK_CLIENT_KEY: bindings.secret(),
+      TIKTOK_CLIENT_SECRET: bindings.secret(),
     },
   },
 });

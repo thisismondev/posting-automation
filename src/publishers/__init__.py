@@ -1,4 +1,4 @@
-"""Modul publisher media sosial (Facebook Page, Instagram Reels, Threads Video, siap ekspansi TikTok)."""
+"""Modul publisher media sosial (Facebook Page, Instagram Reels, Threads Video, TikTok Video)."""
 
 from src.publishers.base import (
     MetaApiError,

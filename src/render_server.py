@@ -26,8 +26,15 @@ JOB_ID_PATTERN = re.compile(r"^[0-9a-fA-F-]{16,64}$")
 OAUTH_LOG_QUERY_PATTERN = re.compile(r"(/oauth/[^\s?]+)\?[^\s\"']+")
 OAUTH_PROXY_GET_PATHS = frozenset(
     {
+        "/",
+        "/privacy",
+        "/privacy-policy",
+        "/terms",
+        "/terms-of-service",
+        "/data-deletion",
         "/oauth/meta/callback",
         "/oauth/threads/callback",
+        "/oauth/tiktok/callback",
         "/oauth/meta/deauthorize",
         "/oauth/meta/data-deletion",
     }
@@ -271,6 +278,13 @@ def build_handler_class(
         def _is_authorized(self) -> bool:
             provided = self.headers.get("X-Callback-Secret")
             return _secret_matches(provided, callback_secret)
+
+        def do_HEAD(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path in OAUTH_PROXY_GET_PATHS:
+                self._proxy_oauth_to_worker("HEAD")
+                return
+            self._send_bytes(HTTPStatus.NOT_FOUND, "application/json; charset=utf-8", b"")
 
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]

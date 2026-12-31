@@ -9,6 +9,7 @@ import {
   listPublishJobsForRenderJob,
   listQueuedJobs,
   listQueuedPublishJobs,
+  listSocialAccounts,
   listWakingSessions,
   markJobRunning,
   markPublishJobPublishing,
@@ -22,6 +23,12 @@ import {
   syncPublishStatusCard,
 } from "./handler.ts";
 import {
+  renderDataDeletionPage,
+  renderLandingPage,
+  renderPrivacyPolicyPage,
+  renderTermsOfServicePage,
+} from "./legal.ts";
+import {
   deleteJobMedia,
   handleInternalMediaPut,
   handleSignedMediaRequest,
@@ -29,10 +36,14 @@ import {
 } from "./media.ts";
 import {
   ensureFreshThreadsToken,
+  ensureFreshTikTokToken,
   getMetaGraphVersion,
+  getTikTokPostMode,
+  getTikTokPrivacyLevel,
   handleMetaComplianceCallback,
   handleMetaOAuthCallback,
   handleThreadsOAuthCallback,
+  handleTikTokOAuthCallback,
 } from "./oauth.ts";
 import { escapeHtml } from "./parser.ts";
 import {
@@ -67,6 +78,33 @@ export default {
         });
       }
 
+      // Halaman publik & dokumen legal (Meta + TikTok Developer compliance)
+      if ((request.method === "GET" || request.method === "HEAD") && pathname === "/") {
+        return renderLandingPage(url.origin, request.method);
+      }
+
+      if (
+        (request.method === "GET" || request.method === "HEAD") &&
+        (pathname === "/privacy" || pathname === "/privacy-policy")
+      ) {
+        return renderPrivacyPolicyPage(url.origin, request.method);
+      }
+
+      if (
+        (request.method === "GET" || request.method === "HEAD") &&
+        (pathname === "/terms" || pathname === "/terms-of-service")
+      ) {
+        return renderTermsOfServicePage(url.origin, request.method);
+      }
+
+      if ((request.method === "GET" || request.method === "HEAD") && pathname === "/data-deletion") {
+        return renderDataDeletionPage(
+          url.origin,
+          url.searchParams.get("code"),
+          request.method,
+        );
+      }
+
       // OAuth callbacks Meta (FB Page + IG) & Threads + Compliance endpoints
       if (request.method === "GET" && pathname === "/oauth/meta/callback") {
         return handleMetaOAuthCallback(request, env);
@@ -76,18 +114,22 @@ export default {
         return handleThreadsOAuthCallback(request, env);
       }
 
+      if (request.method === "GET" && pathname === "/oauth/tiktok/callback") {
+        return handleTikTokOAuthCallback(request, env);
+      }
+
       if (
         (request.method === "GET" || request.method === "POST") &&
         pathname === "/oauth/meta/deauthorize"
       ) {
-        return handleMetaComplianceCallback("deauthorize");
+        return handleMetaComplianceCallback("deauthorize", url.origin);
       }
 
       if (
         (request.method === "GET" || request.method === "POST") &&
         pathname === "/oauth/meta/data-deletion"
       ) {
-        return handleMetaComplianceCallback("data-deletion");
+        return handleMetaComplianceCallback("data-deletion", url.origin);
       }
 
       // Public signed media URLs (untuk diunduh server Meta & Threads dari R2)
@@ -235,6 +277,9 @@ export default {
         if (publishJob.provider === "threads") {
           const fresh = await ensureFreshThreadsToken(env, account, false);
           accessToken = fresh.accessToken;
+        } else if (publishJob.provider === "tiktok") {
+          const fresh = await ensureFreshTikTokToken(env, account, false);
+          accessToken = fresh.accessToken;
         } else {
           const encKey = env.TOKEN_ENCRYPTION_KEY?.trim();
           if (!encKey) {
@@ -267,6 +312,8 @@ export default {
           account_name: account.account_name,
           access_token: accessToken,
           graph_version: getMetaGraphVersion(env),
+          tiktok_mode: getTikTokPostMode(env),
+          tiktok_privacy_level: getTikTokPrivacyLevel(env),
           caption: renderJob.hashtag,
           media: signedMedia,
         });
@@ -315,16 +362,19 @@ export default {
           if (payload.status === "published") {
             await sendOrUpdatePublishLinksReport(env, renderJob);
 
-            // Bersihkan media R2 otomatis jika ketiga platform Meta sudah berstatus published
-            const allPubJobs = await listPublishJobsForRenderJob(env.DB, renderJob.id);
+            // Bersihkan media R2 otomatis jika semua akun terhubung sudah berstatus published
+            const [allPubJobs, connectedAccounts] = await Promise.all([
+              listPublishJobsForRenderJob(env.DB, renderJob.id),
+              listSocialAccounts(env.DB),
+            ]);
             const publishedProviders = new Set(
               allPubJobs.filter((j) => j.status === "published").map((j) => j.provider),
             );
-            if (
-              publishedProviders.has("facebook_page") &&
-              publishedProviders.has("instagram") &&
-              publishedProviders.has("threads")
-            ) {
+            const targetProviders =
+              connectedAccounts.length > 0
+                ? connectedAccounts.map((acc) => acc.provider)
+                : (["facebook_page", "instagram", "threads"] as const);
+            if (targetProviders.every((p) => publishedProviders.has(p))) {
               await deleteJobMedia(env.MEDIA_BUCKET, renderJob.id);
             }
           } else if (!cardUpdated) {
@@ -333,7 +383,9 @@ export default {
                 ? "📘 Facebook Page"
                 : publishJob.provider === "instagram"
                   ? "📸 Instagram"
-                  : "🧵 Threads";
+                  : publishJob.provider === "threads"
+                    ? "🧵 Threads"
+                    : "🎵 TikTok";
             await sendTelegramMessage(
               env.TELEGRAM_BOT_TOKEN,
               renderJob.chat_id,

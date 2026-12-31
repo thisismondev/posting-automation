@@ -72,7 +72,7 @@ def build_publish_reply_markup(job_id: str, hashtag: str = "") -> dict[str, Any]
         [
             [
                 {
-                    "text": "📤 Publish Semua (FB + IG + Threads)",
+                    "text": "📤 Publish Semua (Akun Terhubung)",
                     "callback_data": f"pub:{job_id}:all",
                     "style": "primary",
                 }
@@ -80,7 +80,10 @@ def build_publish_reply_markup(job_id: str, hashtag: str = "") -> dict[str, Any]
             [
                 {"text": "📘 FB Page", "callback_data": f"pub:{job_id}:facebook_page"},
                 {"text": "📸 Instagram", "callback_data": f"pub:{job_id}:instagram"},
+            ],
+            [
                 {"text": "🧵 Threads", "callback_data": f"pub:{job_id}:threads"},
+                {"text": "🎵 TikTok", "callback_data": f"pub:{job_id}:tiktok"},
             ],
             [{"text": "🚀 Start Lagi", "callback_data": "start_render_flow", "style": "success"}],
         ]

@@ -322,14 +322,22 @@ class InMemoryD1Mock {
           return { meta: { changes: 0 } };
         }
         if (sql.includes("INSERT INTO oauth_states")) {
-          const [state, provider, user_id, chat_id, expires_at] = args as [
+          const [state, provider, user_id, chat_id, expires_at, code_verifier] = args as [
             string,
             OAuthStateRow["provider"],
             string,
             string,
             string,
+            string | null | undefined,
           ];
-          self.oauthStates.set(state, { state, provider, user_id, chat_id, expires_at });
+          self.oauthStates.set(state, {
+            state,
+            provider,
+            user_id,
+            chat_id,
+            expires_at,
+            code_verifier: code_verifier ?? null,
+          });
           return { meta: { changes: 1 } };
         }
         if (sql.includes("DELETE FROM oauth_states WHERE expires_at < ?")) {
@@ -354,6 +362,8 @@ class InMemoryD1Mock {
             account_name,
             access_token_enc,
             expires_at,
+            refresh_token_enc,
+            refresh_expires_at,
             refreshed_at,
             updated_at,
           ] = args as [
@@ -361,6 +371,8 @@ class InMemoryD1Mock {
             string,
             string,
             string,
+            string | null,
+            string | null,
             string | null,
             string,
             string,
@@ -371,6 +383,8 @@ class InMemoryD1Mock {
             account_name,
             access_token_enc,
             expires_at,
+            refresh_token_enc,
+            refresh_expires_at,
             refreshed_at,
             updated_at,
           });
@@ -581,6 +595,79 @@ describe("worker HTTP routes & wake-first Render flow", () => {
       ctx,
     );
     expect(pendingRes.status).toBe(401);
+  });
+
+  it("serves public landing, privacy policy, terms of service, and data deletion pages (GET & HEAD)", async () => {
+    const db = new InMemoryD1Mock();
+    const env = createTestEnv(db);
+    const { ctx } = createMockCtx();
+
+    const homeRes = await worker.fetch(new Request("https://example.workers.dev/"), env, ctx);
+    expect(homeRes.status).toBe(200);
+    expect(homeRes.headers.get("content-type")).toContain("text/html");
+    const homeHtml = await homeRes.text();
+    expect(homeHtml).toContain("Posting Misi Automation");
+    expect(homeHtml).toContain("https://example.workers.dev/privacy");
+    expect(homeHtml).toContain("https://example.workers.dev/terms");
+    expect(homeHtml).toContain("https://example.workers.dev/data-deletion");
+
+    for (const path of ["/privacy", "/privacy-policy"]) {
+      const res = await worker.fetch(new Request(`https://example.workers.dev${path}`), env, ctx);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toContain("text/html");
+      const html = await res.text();
+      expect(html).toContain("Privacy Policy");
+      expect(html).toContain("mondostudio.dev@gmail.com");
+      expect(html).toContain("TikTok");
+      expect(html).toContain("Meta");
+      expect(html).toContain("/data-deletion");
+    }
+
+    const headPrivacyRes = await worker.fetch(
+      new Request("https://example.workers.dev/privacy", { method: "HEAD" }),
+      env,
+      ctx,
+    );
+    expect(headPrivacyRes.status).toBe(200);
+    expect(headPrivacyRes.headers.get("content-type")).toContain("text/html");
+    expect(await headPrivacyRes.text()).toBe("");
+
+    for (const path of ["/terms", "/terms-of-service"]) {
+      const res = await worker.fetch(new Request(`https://example.workers.dev${path}`), env, ctx);
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      expect(html).toContain("Terms of Service");
+      expect(html).toContain("TikTok");
+    }
+
+    const delRes = await worker.fetch(
+      new Request("https://example.workers.dev/data-deletion?code=abc<script>123"),
+      env,
+      ctx,
+    );
+    expect(delRes.status).toBe(200);
+    expect(delRes.headers.get("cache-control")).toBe("no-store");
+    const delHtml = await delRes.text();
+    expect(delHtml).toContain("Data Deletion Instructions");
+    expect(delHtml).toContain("abc&lt;script&gt;123");
+    expect(delHtml).not.toContain("<script>");
+
+    const metaDelCb = await worker.fetch(
+      new Request("https://example.workers.dev/oauth/meta/data-deletion", { method: "POST" }),
+      env,
+      ctx,
+    );
+    expect(metaDelCb.status).toBe(200);
+    const metaDelJson = (await metaDelCb.json()) as {
+      ok: boolean;
+      url?: string;
+      confirmation_code?: string;
+    };
+    expect(metaDelJson.ok).toBe(true);
+    expect(metaDelJson.confirmation_code).toBeTruthy();
+    expect(metaDelJson.url).toBe(
+      `https://example.workers.dev/data-deletion?code=${metaDelJson.confirmation_code}`,
+    );
   });
 
   it("blocks free-text Drive URL while idle and prompts user to press Start button", async () => {
@@ -1414,7 +1501,7 @@ describe("worker HTTP routes & wake-first Render flow", () => {
       tgCalls.some(
         (c) =>
           c.method === "editMessageText" &&
-          String(c.body.text).includes("Sedang mengunggah &amp; memproses di server Meta"),
+          String(c.body.text).includes("Sedang mengunggah &amp; memproses di server platform"),
       ),
     ).toBe(true);
     expect(
@@ -1810,5 +1897,215 @@ describe("worker HTTP routes & wake-first Render flow", () => {
     );
     expect(db.socialAccounts.get("facebook_page")?.account_name).toBe("Proxy Page");
     expect(db.socialAccounts.get("instagram")?.account_name).toBe("@proxy_ig");
+  });
+
+  it("handles TikTok OAuth v2 PKCE, refresh token rotation on claim, Inbox Draft status card, and Direct permalink report", async () => {
+    const db = new InMemoryD1Mock();
+    const r2 = new InMemoryR2Mock();
+    const env = createTestEnv(db, {
+      MEDIA_BUCKET: r2 as unknown as R2Bucket,
+      TOKEN_ENCRYPTION_KEY: "test-enc-key-tiktok-32",
+      TIKTOK_CLIENT_KEY: "tt-client-key",
+      TIKTOK_CLIENT_SECRET: "tt-client-secret",
+      TIKTOK_POST_MODE: "inbox",
+    });
+
+    const tgCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+    const seenTokenBodies: string[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/health")) {
+          return Response.json({ ok: true, service: "posting-misi-renderer" });
+        }
+        if (url.includes("api.telegram.org")) {
+          const method = url.split("/").pop() ?? "";
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          tgCalls.push({ method, body });
+          return Response.json({ ok: true, result: { message_id: 960 + tgCalls.length } });
+        }
+        if (url === "https://open.tiktokapis.com/v2/oauth/token/") {
+          const rawBody = String(init?.body ?? "");
+          seenTokenBodies.push(rawBody);
+          if (rawBody.includes("grant_type=authorization_code")) {
+            return Response.json({
+              access_token: "tt_access_initial",
+              expires_in: 7200,
+              refresh_token: "tt_refresh_v1",
+              refresh_expires_in: 31536000,
+              open_id: "tt_open_123",
+              scope: "user.info.basic,video.upload",
+            });
+          }
+          if (rawBody.includes("grant_type=refresh_token")) {
+            expect(rawBody).toContain("refresh_token=tt_refresh_v1");
+            return Response.json({
+              access_token: "tt_access_rotated",
+              expires_in: 7200,
+              refresh_token: "tt_refresh_v2",
+              refresh_expires_in: 31536000,
+              open_id: "tt_open_123",
+            });
+          }
+        }
+        if (url.startsWith("https://open.tiktokapis.com/v2/user/info/")) {
+          return Response.json({
+            data: { user: { open_id: "tt_open_123", display_name: "Misi Creator" } },
+            error: { code: "ok" },
+          });
+        }
+        if (url.endsWith("/publish")) {
+          return Response.json({ ok: true, queue_position: 0 }, { status: 202 });
+        }
+        return new Response(`unexpected ${url}`, { status: 404 });
+      }),
+    );
+
+    // 1. /connect -> buat link TikTok dengan PKCE S256 & Render redirect_uri
+    await sendWebhook(env, {
+      update_id: 900,
+      message: {
+        message_id: 700,
+        from: { id: 1257385840 },
+        chat: { id: 1257385840 },
+        text: "/connect",
+      },
+    });
+    const connectMsg = tgCalls.find((c) => c.method === "sendMessage")!;
+    const buttons = (
+      connectMsg.body.reply_markup as { inline_keyboard: Array<Array<{ text: string; url: string }>> }
+    ).inline_keyboard.flat();
+    const ttBtn = buttons.find((b) => b.text.includes("TikTok"))!;
+    const ttAuthUrl = new URL(ttBtn.url);
+    expect(ttAuthUrl.origin + ttAuthUrl.pathname).toBe("https://www.tiktok.com/v2/auth/authorize/");
+    expect(ttAuthUrl.searchParams.get("client_key")).toBe("tt-client-key");
+    expect(ttAuthUrl.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(ttAuthUrl.searchParams.get("code_challenge")).toBeTruthy();
+    expect(ttAuthUrl.searchParams.get("redirect_uri")).toBe(
+      "https://posting-misi-renderer.onrender.com/oauth/tiktok/callback",
+    );
+
+    const ttState = ttAuthUrl.searchParams.get("state")!;
+    const storedState = db.oauthStates.get(ttState)!;
+    expect(storedState.code_verifier).toBeTruthy();
+
+    // 2. Callback OAuth TikTok -> simpan access_token & refresh_token terenkripsi
+    const { ctx } = createMockCtx();
+    const cbRes = await worker.fetch(
+      new Request(`https://example.workers.dev/oauth/tiktok/callback?code=tt_code_1&state=${ttState}`),
+      env,
+      ctx,
+    );
+    expect(cbRes.status).toBe(200);
+    expect(seenTokenBodies[0]).toContain(`code_verifier=${storedState.code_verifier}`);
+
+    const savedAcc = db.socialAccounts.get("tiktok")!;
+    expect(savedAcc.account_id).toBe("tt_open_123");
+    expect(savedAcc.account_name).toBe("Misi Creator");
+    expect(savedAcc.refresh_token_enc).toBeTruthy();
+
+    // 3. Paksa access_token kedaluwarsa -> klaim publish job harus auto-rotate refresh token
+    savedAcc.expires_at = new Date(Date.now() - 60_000).toISOString();
+    const renderJobId = "33333333-3333-3333-3333-333333333333";
+    await r2.put(`jobs/${renderJobId}/video_1.mp4`, "video-bytes", {
+      httpMetadata: { contentType: "video/mp4" },
+    });
+    db.jobs.set(renderJobId, {
+      id: renderJobId,
+      user_id: "1257385840",
+      chat_id: "1257385840",
+      status_message_id: 701,
+      drive_url: "https://drive.google.com/drive/folders/abc",
+      hashtag: "#TikTokTest",
+      status: "completed",
+      files_json: null,
+      media_manifest_json: JSON.stringify({
+        photos: [],
+        videos: [
+          { name: "video_1.mp4", r2_key: `jobs/${renderJobId}/video_1.mp4`, content_type: "video/mp4" },
+        ],
+      }),
+      report_message_id: null,
+      publish_status_message_id: null,
+      elapsed_seconds: 10,
+      error_message: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    });
+
+    await sendWebhook(env, {
+      update_id: 901,
+      callback_query: {
+        id: "cb-pub-tt",
+        from: { id: 1257385840 },
+        message: { message_id: 702, chat: { id: 1257385840 } },
+        data: `${CALLBACK_PUBLISH_PREFIX}${renderJobId}:tiktok`,
+      },
+    });
+    const pubJob = [...db.publishJobs.values()][0]!;
+    expect(pubJob.provider).toBe("tiktok");
+
+    const claimRes = await worker.fetch(
+      new Request(`https://example.workers.dev/internal/publish-jobs/${pubJob.id}`, {
+        headers: { "X-Callback-Secret": env.WORKER_CALLBACK_SECRET },
+      }),
+      env,
+      ctx,
+    );
+    expect(claimRes.status).toBe(200);
+    const claimJson = (await claimRes.json()) as {
+      access_token: string;
+      tiktok_mode: string;
+    };
+    expect(claimJson.access_token).toBe("tt_access_rotated");
+    expect(claimJson.tiktok_mode).toBe("inbox");
+    // Refresh token di D1 sudah terotasi ke v2
+    const rotatedRefresh = await decryptSecret(
+      db.socialAccounts.get("tiktok")!.refresh_token_enc!,
+      env.TOKEN_ENCRYPTION_KEY!,
+    );
+    expect(rotatedRefresh).toBe("tt_refresh_v2");
+
+    // 4. Callback publish Inbox Draft (permalink kosong) -> kartu status tampilkan Inbox/Draft + R2 dibersihkan
+    const pubCbRes = await worker.fetch(
+      new Request("https://example.workers.dev/internal/publish-callback", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Callback-Secret": env.WORKER_CALLBACK_SECRET,
+        },
+        body: JSON.stringify({
+          publish_job_id: pubJob.id,
+          status: "published",
+          remote_post_ids: ["v_inbox_001"],
+          remote_post_urls: [],
+        }),
+      }),
+      env,
+      ctx,
+    );
+    expect(pubCbRes.status).toBe(200);
+    expect(r2.objects.size).toBe(0);
+
+    const card = formatPublishStatusCard(renderJobId, [db.publishJobs.get(pubJob.id)!]);
+    expect(card.html).toContain("Inbox/Draft TikTok");
+
+    // 5. Verifikasi formatPublishLinksReport mengisi slot Tiktok saat Direct Post punya permalink
+    const directReport = formatPublishLinksReport([
+      {
+        id: "pj-tt-direct",
+        render_job_id: renderJobId,
+        provider: "tiktok",
+        status: "published",
+        remote_post_ids_json: JSON.stringify(["7399123"]),
+        remote_post_urls_json: JSON.stringify(["https://www.tiktok.com/@misi/video/7399123"]),
+        error_message: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+    ]);
+    expect(directReport).toContain("Tiktok : https://www.tiktok.com/@misi/video/7399123");
   });
 });

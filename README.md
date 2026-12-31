@@ -57,7 +57,7 @@ Posting Misi/
 │   ├── job_runner.py            # [Prod] Eksekusi job cloud, upload bertahap ke Telegram & callback
 │   ├── pipeline.py              # [Prod: check_prerequisites | Dev: generate_assets & CLI]
 │   ├── telegram_bot.py          # [Dev/Lokal] Telegram Bot lokal mode polling
-│   └── publishers/            # [Prod] Auto-publish Meta (FB Page, IG Reels, Threads Video)
+│   └── publishers/            # [Prod] Auto-publish Meta (FB Page, IG Reels, Threads) & TikTok Video
 └── worker/
     ├── cloudflare.config.ts     # [Prod] Konfigurasi Cloudflare Worker, D1 + R2 binding & secrets
     ├── package.json             # [Prod & Dev] Script build, typecheck, test (Vitest), dev, deploy
@@ -94,8 +94,8 @@ Posting Misi/
 | Perintah | Fungsi |
 | :--- | :--- |
 | `/start` | Tampilkan layar awal & tombol **`🚀 Start`** |
-| `/connect` | Hubungkan akun **Facebook Page + Instagram** & **Threads** via OAuth 2.0 (auto-wake proxy callback Render `*.onrender.com` agar 1 klik di browser bebas blokir ISP, plus cadangan *paste* URL callback di chat) |
-| `/accounts` | Cek status koneksi akun Meta, masa berlaku token, refresh Threads, atau putus akun |
+| `/connect` | Hubungkan akun **Facebook Page + Instagram**, **Threads**, dan **TikTok** via OAuth 2.0 (auto-wake proxy callback Render `*.onrender.com` agar 1 klik di browser bebas blokir ISP, plus cadangan *paste* URL callback di chat) |
+| `/accounts` | Cek status koneksi akun Meta & TikTok, masa berlaku token, refresh Threads/TikTok, atau putus akun |
 | `/status` | Cek status mesin render, job terakhir (timestamp **WITA**), serta tombol **`🧹 Reset Job Macet`** jika ada job tersangkut |
 | `/audio` | Lihat daftar file `.mp3` yang tersedia di mesin render |
 | `/id` | Cek Telegram User ID Anda (untuk diisi ke `ALLOWED_USER_IDS`) |

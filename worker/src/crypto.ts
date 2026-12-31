@@ -77,6 +77,17 @@ export function generateRandomState(byteLength = 24): string {
   return toBase64Url(bytes);
 }
 
+export function generatePkceCodeVerifier(byteLength = 48): string {
+  // 48 bytes -> 64 base64url chars (RFC 7636: 43-128 chars)
+  const bytes = crypto.getRandomValues(new Uint8Array(byteLength));
+  return toBase64Url(bytes);
+}
+
+export async function computePkceCodeChallenge(verifier: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  return toBase64Url(new Uint8Array(digest));
+}
+
 async function computeMediaSignature(
   secret: string,
   jobId: string,

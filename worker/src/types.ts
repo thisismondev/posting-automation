@@ -1,5 +1,6 @@
-export type SocialProvider = "facebook_page" | "instagram" | "threads";
-export type OAuthProvider = "meta" | "threads";
+export type SocialProvider = "facebook_page" | "instagram" | "threads" | "tiktok";
+export type OAuthProvider = "meta" | "threads" | "tiktok";
+export type TikTokPostMode = "inbox" | "direct";
 export type PublishJobStatus = "queued" | "publishing" | "published" | "failed";
 
 export interface WorkerEnv {
@@ -17,6 +18,11 @@ export interface WorkerEnv {
   META_GRAPH_VERSION?: string;
   THREADS_APP_ID?: string;
   THREADS_APP_SECRET?: string;
+  TIKTOK_CLIENT_KEY?: string;
+  TIKTOK_CLIENT_SECRET?: string;
+  TIKTOK_POST_MODE?: string;
+  TIKTOK_PRIVACY_LEVEL?: string;
+  TIKTOK_SCOPES?: string;
 }
 
 export type WizardState = "WAKING_RENDER" | "ASK_DRIVE_URL" | "ASK_HASHTAG";
@@ -73,6 +79,7 @@ export interface OAuthStateRow {
   user_id: string;
   chat_id: string;
   expires_at: string;
+  code_verifier?: string | null;
 }
 
 export interface SocialAccountRow {
@@ -81,6 +88,8 @@ export interface SocialAccountRow {
   account_name: string;
   access_token_enc: string;
   expires_at: string | null;
+  refresh_token_enc?: string | null;
+  refresh_expires_at?: string | null;
   refreshed_at: string;
   updated_at: string;
 }

@@ -24,9 +24,13 @@ import {
 import {
   completeMetaOAuthFromParams,
   completeThreadsOAuthFromParams,
+  completeTikTokOAuthFromParams,
   createMetaOAuthLink,
   createThreadsOAuthLink,
+  createTikTokOAuthLink,
   ensureFreshThreadsToken,
+  ensureFreshTikTokToken,
+  getTikTokPostMode,
   parseOAuthCallbackUrl,
   resolveAllowedOAuthOrigins,
   resolveOAuthCallbackOrigin,
@@ -53,6 +57,7 @@ import {
   CALLBACK_DISCONNECT_PREFIX,
   CALLBACK_PUBLISH_PREFIX,
   CALLBACK_REFRESH_THREADS,
+  CALLBACK_REFRESH_TIKTOK,
   CALLBACK_RESET_ACTIVE_JOBS,
   CALLBACK_START_FLOW,
   CANCEL_BUTTON_MARKUP,
@@ -104,15 +109,22 @@ const PROVIDER_LABELS: Record<SocialProvider, string> = {
   facebook_page: "📘 Facebook Page",
   instagram: "📸 Instagram",
   threads: "🧵 Threads",
+  tiktok: "🎵 TikTok",
 };
 
 const PROVIDER_SHORT_LABELS: Record<SocialProvider, string> = {
   facebook_page: "FB Page",
   instagram: "Instagram",
   threads: "Threads",
+  tiktok: "TikTok",
 };
 
-const ALL_META_PROVIDERS: SocialProvider[] = ["facebook_page", "instagram", "threads"];
+const ALL_SOCIAL_PROVIDERS: SocialProvider[] = [
+  "facebook_page",
+  "instagram",
+  "threads",
+  "tiktok",
+];
 
 function formatInitialRenderStatusCard(step1Detail: string): string {
   return (
@@ -126,7 +138,12 @@ function formatInitialRenderStatusCard(step1Detail: string): string {
 }
 
 function isSocialProvider(value: string): value is SocialProvider {
-  return value === "facebook_page" || value === "instagram" || value === "threads";
+  return (
+    value === "facebook_page" ||
+    value === "instagram" ||
+    value === "threads" ||
+    value === "tiktok"
+  );
 }
 
 function parseUrlsJson(raw: string | null): string[] {
@@ -134,7 +151,9 @@ function parseUrlsJson(raw: string | null): string[] {
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+    return parsed.filter(
+      (item): item is string => typeof item === "string" && /^https?:\/\//i.test(item.trim()),
+    );
   } catch {
     return [];
   }
@@ -157,12 +176,13 @@ export function formatPublishLinksReport(publishJobs: PublishJobRow[]): string {
   };
 
   const ig = formatSlot("instagram");
+  const tk = formatSlot("tiktok");
   const th = formatSlot("threads");
   const fb = formatSlot("facebook_page");
 
   return [
     `Instagram : ${ig}`,
-    "Tiktok : ",
+    `Tiktok : ${tk}`,
     `Threads : ${th}`,
     `Facebook : ${fb}`,
   ].join("\n");
@@ -229,7 +249,7 @@ export function formatPublishStatusCard(
   const failedProviders: SocialProvider[] = [];
   const remainingProviders: SocialProvider[] = [];
 
-  for (const provider of ALL_META_PROVIDERS) {
+  for (const provider of ALL_SOCIAL_PROVIDERS) {
     const job = latestByProvider.get(provider);
     const label = PROVIDER_LABELS[provider];
     if (!job) {
@@ -243,13 +263,21 @@ export function formatPublishStatusCard(
       statusLines.push(`⏳ <b>${label}</b> — Menunggu antrean mesin render...`);
     } else if (job.status === "publishing") {
       activeCount += 1;
-      statusLines.push(`⚙️ <b>${label}</b> — Sedang mengunggah &amp; memproses di server Meta...`);
+      statusLines.push(`⚙️ <b>${label}</b> — Sedang mengunggah &amp; memproses di server platform...`);
     } else if (job.status === "published") {
       publishedCount += 1;
       const urls = parseUrlsJson(job.remote_post_urls_json);
-      const linkPart =
-        urls.length > 0 ? ` (<a href="${escapeHtml(urls[0])}">Buka Post</a>)` : "";
-      statusLines.push(`✅ <b>${label}</b> — Terbit!${linkPart}`);
+      if (urls.length > 0) {
+        statusLines.push(
+          `✅ <b>${label}</b> — Terbit! (<a href="${escapeHtml(urls[0])}">Buka Post</a>)`,
+        );
+      } else if (provider === "tiktok") {
+        statusLines.push(
+          `📥 <b>${label}</b> — Terkirim ke Inbox/Draft TikTok! <i>(Buka aplikasi TikTok di HP untuk posting)</i>`,
+        );
+      } else {
+        statusLines.push(`✅ <b>${label}</b> — Terbit!`);
+      }
     } else {
       failedCount += 1;
       failedProviders.push(provider);
@@ -834,7 +862,8 @@ function formatConnectMessageHtml(
     statusBlock +
     "Pilih tombol di bawah untuk login &amp; memberi izin (link berlaku 15 menit):\n" +
     "• <b>Facebook Page + Instagram</b>: cukup 1x login (pastikan IG bertipe Business/Creator dan tertaut ke FB Page).\n" +
-    "• <b>Threads</b>: login terpisah (pastikan sudah menerima undangan <i>Threads Testers</i> bila App di mode Development).\n\n" +
+    "• <b>Threads</b>: login terpisah (pastikan sudah menerima undangan <i>Threads Testers</i> bila App di mode Development).\n" +
+    "• <b>TikTok</b>: login OAuth v2 resmi (tambahkan akun Anda di <i>Sandbox → Target Users</i> bila App TikTok masih Sandbox).\n\n" +
     "💡 <i>Cadangan: jika halaman callback browser gagal/timeout, salin URL dari address bar lalu tempel langsung ke chat ini.</i>" +
     noteBlock
   );
@@ -863,13 +892,20 @@ async function handleConnectCommand(
     notes.push("⚠️ <code>THREADS_APP_ID</code> belum diatur di secret Cloudflare Worker.");
   }
 
+  if (env.TIKTOK_CLIENT_KEY?.trim()) {
+    const tiktokUrl = await createTikTokOAuthLink(env, workerOrigin, userId, chatId);
+    rows.push([{ text: "🎵 Hubungkan TikTok", url: tiktokUrl }]);
+  } else {
+    notes.push("ℹ️ <code>TIKTOK_CLIENT_KEY</code> belum diatur di secret Cloudflare Worker.");
+  }
+
   if (rows.length === 0) {
     await sendTelegramMessage(
       env.TELEGRAM_BOT_TOKEN,
       chatId,
-      "⚙️ <b>Koneksi Meta belum dikonfigurasi.</b>\n\n" +
+      "⚙️ <b>Koneksi Akun Medsos belum dikonfigurasi.</b>\n\n" +
         `${notes.join("\n")}\n\n` +
-        "Atur secret <code>META_APP_ID</code>, <code>META_APP_SECRET</code>, <code>THREADS_APP_ID</code>, <code>THREADS_APP_SECRET</code>, dan <code>TOKEN_ENCRYPTION_KEY</code> di Cloudflare Worker terlebih dahulu.",
+        "Atur secret <code>META_APP_ID</code>, <code>META_APP_SECRET</code>, <code>THREADS_APP_ID</code>, <code>THREADS_APP_SECRET</code>, <code>TIKTOK_CLIENT_KEY</code>, <code>TIKTOK_CLIENT_SECRET</code>, dan <code>TOKEN_ENCRYPTION_KEY</code> di Cloudflare Worker terlebih dahulu.",
       "HTML",
     );
     return;
@@ -949,17 +985,27 @@ async function handlePastedOAuthCallbackUrl(
           expectedUserId: userId,
           notifyTelegram: false,
         })
-      : await completeThreadsOAuthFromParams(env, {
-          code: parsed.code,
-          state: parsed.state,
-          oauthError: parsed.oauthError,
-          redirectUri: parsed.redirectUri,
-          expectedUserId: userId,
-          notifyTelegram: false,
-        });
+      : parsed.provider === "threads"
+        ? await completeThreadsOAuthFromParams(env, {
+            code: parsed.code,
+            state: parsed.state,
+            oauthError: parsed.oauthError,
+            redirectUri: parsed.redirectUri,
+            expectedUserId: userId,
+            notifyTelegram: false,
+          })
+        : await completeTikTokOAuthFromParams(env, {
+            code: parsed.code,
+            state: parsed.state,
+            oauthError: parsed.oauthError,
+            redirectUri: parsed.redirectUri,
+            expectedUserId: userId,
+            notifyTelegram: false,
+          });
 
   if (result.ok) {
-    const label = parsed.provider === "meta" ? "Meta" : "Threads";
+    const label =
+      parsed.provider === "meta" ? "Meta" : parsed.provider === "threads" ? "Threads" : "TikTok";
     await sendTelegramMessage(
       env.TELEGRAM_BOT_TOKEN,
       chatId,
@@ -984,10 +1030,11 @@ async function buildAccountsStatusView(
   const byProvider = new Map(accounts.map((acc) => [acc.provider, acc]));
 
   const lines: string[] = [];
-  const disconnectRow: InlineKeyboardButton[] = [];
+  const disconnectButtons: InlineKeyboardButton[] = [];
   let hasThreads = false;
+  let hasTikTok = false;
 
-  for (const provider of ALL_META_PROVIDERS) {
+  for (const provider of ALL_SOCIAL_PROVIDERS) {
     const acc = byProvider.get(provider);
     if (!acc) {
       lines.push(`${PROVIDER_LABELS[provider]}: ⚪ Belum terhubung`);
@@ -995,7 +1042,23 @@ async function buildAccountsStatusView(
     }
 
     let expiryInfo = "Permanen";
-    if (acc.expires_at) {
+    if (provider === "tiktok") {
+      const modeTag = getTikTokPostMode(env) === "direct" ? "Direct Post" : "Inbox/Draft";
+      if (acc.refresh_expires_at) {
+        const refMs = Date.parse(acc.refresh_expires_at);
+        if (Number.isFinite(refMs)) {
+          const daysLeft = Math.floor((refMs - Date.now()) / (24 * 60 * 60 * 1000));
+          expiryInfo =
+            daysLeft < 0
+              ? `🔴 Refresh token kedaluwarsa — jalankan /connect ulang (${modeTag})`
+              : `auto-refresh aktif (~${daysLeft} hari lagi, mode ${modeTag})`;
+        } else {
+          expiryInfo = `auto-refresh aktif (mode ${modeTag})`;
+        }
+      } else {
+        expiryInfo = `aktif (mode ${modeTag})`;
+      }
+    } else if (acc.expires_at) {
       const expMs = Date.parse(acc.expires_at);
       if (Number.isFinite(expMs)) {
         const daysLeft = Math.floor((expMs - Date.now()) / (24 * 60 * 60 * 1000));
@@ -1012,8 +1075,14 @@ async function buildAccountsStatusView(
     );
 
     const shortLabel =
-      provider === "facebook_page" ? "Putus FB" : provider === "instagram" ? "Putus IG" : "Putus Threads";
-    disconnectRow.push({
+      provider === "facebook_page"
+        ? "Putus FB"
+        : provider === "instagram"
+          ? "Putus IG"
+          : provider === "threads"
+            ? "Putus Threads"
+            : "Putus TikTok";
+    disconnectButtons.push({
       text: `🔌 ${shortLabel}`,
       callback_data: `${CALLBACK_DISCONNECT_PREFIX}${provider}`,
       style: "danger",
@@ -1021,24 +1090,36 @@ async function buildAccountsStatusView(
     if (provider === "threads") {
       hasThreads = true;
     }
+    if (provider === "tiktok") {
+      hasTikTok = true;
+    }
   }
 
   const keyboard: InlineKeyboardButton[][] = [];
+  const refreshRow: InlineKeyboardButton[] = [];
   if (hasThreads) {
-    keyboard.push([
-      {
-        text: "🔄 Refresh Token Threads",
-        callback_data: CALLBACK_REFRESH_THREADS,
-        style: "primary",
-      },
-    ]);
+    refreshRow.push({
+      text: "🔄 Refresh Threads",
+      callback_data: CALLBACK_REFRESH_THREADS,
+      style: "primary",
+    });
   }
-  if (disconnectRow.length > 0) {
-    keyboard.push(disconnectRow);
+  if (hasTikTok) {
+    refreshRow.push({
+      text: "🔄 Refresh TikTok",
+      callback_data: CALLBACK_REFRESH_TIKTOK,
+      style: "primary",
+    });
+  }
+  if (refreshRow.length > 0) {
+    keyboard.push(refreshRow);
+  }
+  for (let i = 0; i < disconnectButtons.length; i += 2) {
+    keyboard.push(disconnectButtons.slice(i, i + 2));
   }
 
   const text =
-    "🔐 <b>Status Koneksi Akun Meta</b>\n\n" +
+    "🔐 <b>Status Koneksi Akun Medsos</b>\n\n" +
     `${lines.join("\n")}\n\n` +
     "<i>Gunakan /connect untuk menghubungkan atau memperbarui otorisasi akun.</i>";
 
@@ -1113,6 +1194,40 @@ async function handleRefreshThreadsCallback(
   }
 }
 
+async function handleRefreshTikTokCallback(
+  env: WorkerEnv,
+  callbackQuery: TelegramCallbackQuery,
+): Promise<void> {
+  const chatId = String(callbackQuery.message?.chat.id ?? callbackQuery.from.id);
+  const tiktokAcc = await getSocialAccount(env.DB, "tiktok");
+  if (!tiktokAcc) {
+    await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, callbackQuery.id, "Akun TikTok belum terhubung.");
+    return;
+  }
+
+  try {
+    await ensureFreshTikTokToken(env, tiktokAcc, true);
+    await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, callbackQuery.id, "✅ Token TikTok diperbarui!");
+    const view = await buildAccountsStatusView(env);
+    await editOrSendHtml(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      callbackQuery.message?.message_id ?? null,
+      view.text,
+      view.markup,
+    );
+  } catch (error) {
+    const errMsg = error instanceof Error ? error.message : String(error);
+    await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, callbackQuery.id, "❌ Gagal refresh token TikTok.");
+    await sendTelegramMessage(
+      env.TELEGRAM_BOT_TOKEN,
+      chatId,
+      `❌ <b>Gagal refresh token TikTok:</b>\n<code>${escapeHtml(errMsg.slice(0, 400))}</code>\n\nSilakan jalankan /connect untuk login ulang.`,
+      "HTML",
+    );
+  }
+}
+
 async function handlePublishCallback(
   env: WorkerEnv,
   callbackQuery: TelegramCallbackQuery,
@@ -1127,14 +1242,7 @@ async function handlePublishCallback(
 
   const renderJobId = payloadStr.slice(0, sepIdx);
   const targetRaw = payloadStr.slice(sepIdx + 1);
-  const requestedProviders: SocialProvider[] =
-    targetRaw === "all"
-      ? [...ALL_META_PROVIDERS]
-      : isSocialProvider(targetRaw)
-        ? [targetRaw]
-        : [];
-
-  if (requestedProviders.length === 0) {
+  if (targetRaw !== "all" && !isSocialProvider(targetRaw)) {
     await answerCallbackQuery(env.TELEGRAM_BOT_TOKEN, callbackQuery.id, "Target platform tidak dikenal.");
     return;
   }
@@ -1178,6 +1286,12 @@ async function handlePublishCallback(
     listPublishJobsForRenderJob(env.DB, renderJobId),
   ]);
   const accountByProvider = new Map(connectedAccounts.map((a) => [a.provider, a]));
+  const requestedProviders: SocialProvider[] =
+    targetRaw === "all"
+      ? connectedAccounts.length > 0
+        ? ALL_SOCIAL_PROVIDERS.filter((p) => accountByProvider.has(p))
+        : [...ALL_SOCIAL_PROVIDERS]
+      : [targetRaw];
 
   const toDispatch: SocialProvider[] = [];
   const skippedNotes: string[] = [];
@@ -1281,6 +1395,10 @@ async function handleCallbackQuery(
   }
   if (data === CALLBACK_REFRESH_THREADS) {
     await handleRefreshThreadsCallback(env, callbackQuery);
+    return;
+  }
+  if (data === CALLBACK_REFRESH_TIKTOK) {
+    await handleRefreshTikTokCallback(env, callbackQuery);
     return;
   }
   if (data.startsWith(CALLBACK_DISCONNECT_PREFIX)) {

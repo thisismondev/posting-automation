@@ -14,6 +14,7 @@ export const CALLBACK_RESET_ACTIVE_JOBS = "reset_active_jobs";
 export const CALLBACK_PUBLISH_PREFIX = "pub:";
 export const CALLBACK_DISCONNECT_PREFIX = "disc:";
 export const CALLBACK_REFRESH_THREADS = "refresh_threads";
+export const CALLBACK_REFRESH_TIKTOK = "refresh_tiktok";
 
 export function buildCopyTextButton(label: string, text: string): InlineKeyboardButton | null {
   const trimmed = text.trim();
@@ -33,7 +34,7 @@ export function buildPublishMarkup(jobId: string, hashtag?: string): InlineKeybo
   }
   rows.push([
     {
-      text: "📤 Publish Semua (FB + IG + Threads)",
+      text: "📤 Publish Semua (Akun Terhubung)",
       callback_data: `${CALLBACK_PUBLISH_PREFIX}${jobId}:all`,
       style: "primary",
     },
@@ -41,7 +42,10 @@ export function buildPublishMarkup(jobId: string, hashtag?: string): InlineKeybo
   rows.push([
     { text: "📘 FB Page", callback_data: `${CALLBACK_PUBLISH_PREFIX}${jobId}:facebook_page` },
     { text: "📸 Instagram", callback_data: `${CALLBACK_PUBLISH_PREFIX}${jobId}:instagram` },
+  ]);
+  rows.push([
     { text: "🧵 Threads", callback_data: `${CALLBACK_PUBLISH_PREFIX}${jobId}:threads` },
+    { text: "🎵 TikTok", callback_data: `${CALLBACK_PUBLISH_PREFIX}${jobId}:tiktok` },
   ]);
   rows.push([{ text: "🚀 Start Lagi", callback_data: CALLBACK_START_FLOW, style: "success" }]);
   return { inline_keyboard: rows };
@@ -98,7 +102,7 @@ export const HELP_TEXT =
   "3. Kirim <b>hashtag</b> → foto, video 9:16, dan hashtag langsung dikirim ke sini\n\n" +
   "<b>Menu Perintah:</b>\n" +
   "• /start — Tampilkan tombol Start\n" +
-  "• /connect — Hubungkan akun Facebook Page, Instagram &amp; Threads\n" +
+  "• /connect — Hubungkan akun Facebook Page, Instagram, Threads &amp; TikTok\n" +
   "• /accounts — Cek status koneksi &amp; token akun medsos\n" +
   "• /status — Cek status render &amp; riwayat job terakhir\n" +
   "• /audio — Lihat daftar musik MP3 di mesin render\n" +

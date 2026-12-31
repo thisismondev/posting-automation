@@ -100,6 +100,7 @@ class TestJobRunnerStatusFase1(unittest.TestCase):
         )
         self.assertEqual(rows[1][0]["style"], "primary")
         self.assertEqual(rows[-1][0]["style"], "success")
+        self.assertIn("pub:job-abc:tiktok", json.dumps(markup))
 
         # Hashtag terlalu panjang (>256 karakter) tidak boleh menyertakan tombol copy_text
         long_tag = "#" + ("a" * TELEGRAM_COPY_TEXT_MAX_LEN)

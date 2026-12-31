@@ -17,6 +17,7 @@ from src.publishers.base import (
 from src.publishers.meta_facebook import publish_facebook_page_photos
 from src.publishers.meta_instagram import publish_instagram_reel
 from src.publishers.meta_threads import publish_threads_video
+from src.publishers.tiktok import publish_tiktok_video
 
 
 def _parse_media_items(raw_list: Any) -> list[PublishMediaItem]:
@@ -82,6 +83,8 @@ def fetch_publish_job_payload(
         caption=str(data.get("caption") or ""),
         photos=_parse_media_items(media_obj.get("photos")),
         videos=_parse_media_items(media_obj.get("videos")),
+        tiktok_mode=str(data.get("tiktok_mode") or "inbox"),
+        tiktok_privacy_level=str(data.get("tiktok_privacy_level") or "SELF_ONLY"),
     )
 
 
@@ -115,6 +118,8 @@ def publish_to_platform(
             return publish_instagram_reel(payload, http_client)
         if payload.provider == "threads":
             return publish_threads_video(payload, http_client)
+        if payload.provider == "tiktok":
+            return publish_tiktok_video(payload, http_client)
         raise MetaApiError(f"Provider publish tidak didukung: {payload.provider}")
     finally:
         if owns_client:
@@ -144,8 +149,8 @@ def run_publish_job_by_id(
             flush=True,
         )
         result = publish_to_platform(payload)
-        post_ids = [item.post_id for item in result.posts]
-        post_urls = [item.permalink for item in result.posts]
+        post_ids = [item.post_id for item in result.posts if item.post_id]
+        post_urls = [item.permalink for item in result.posts if item.permalink]
 
         post_publish_callback(
             worker_base_url,

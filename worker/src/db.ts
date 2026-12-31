@@ -283,15 +283,23 @@ export async function createOAuthState(
     userId: string;
     chatId: string;
     ttlSeconds?: number;
+    codeVerifier?: string | null;
   },
 ): Promise<void> {
   const expiresAt = new Date(Date.now() + (params.ttlSeconds ?? 600) * 1000).toISOString();
   await db
     .prepare(
-      `INSERT INTO oauth_states (state, provider, user_id, chat_id, expires_at)
-       VALUES (?, ?, ?, ?, ?)`,
+      `INSERT INTO oauth_states (state, provider, user_id, chat_id, expires_at, code_verifier)
+       VALUES (?, ?, ?, ?, ?, ?)`,
     )
-    .bind(params.state, params.provider, params.userId, params.chatId, expiresAt)
+    .bind(
+      params.state,
+      params.provider,
+      params.userId,
+      params.chatId,
+      expiresAt,
+      params.codeVerifier ?? null,
+    )
     .run();
 }
 
@@ -312,7 +320,7 @@ export async function consumeOAuthState(
 ): Promise<OAuthStateRow | null> {
   const row = await db
     .prepare(
-      `SELECT state, provider, user_id, chat_id, expires_at
+      `SELECT state, provider, user_id, chat_id, expires_at, code_verifier
        FROM oauth_states WHERE state = ?`,
     )
     .bind(state)
@@ -344,19 +352,24 @@ export async function upsertSocialAccount(
     accountName: string;
     accessTokenEnc: string;
     expiresAt: string | null;
+    refreshTokenEnc?: string | null;
+    refreshExpiresAt?: string | null;
   },
 ): Promise<void> {
   const now = new Date().toISOString();
   await db
     .prepare(
       `INSERT INTO social_accounts (
-         provider, account_id, account_name, access_token_enc, expires_at, refreshed_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?)
+         provider, account_id, account_name, access_token_enc, expires_at,
+         refresh_token_enc, refresh_expires_at, refreshed_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(provider) DO UPDATE SET
          account_id = excluded.account_id,
          account_name = excluded.account_name,
          access_token_enc = excluded.access_token_enc,
          expires_at = excluded.expires_at,
+         refresh_token_enc = excluded.refresh_token_enc,
+         refresh_expires_at = excluded.refresh_expires_at,
          refreshed_at = excluded.refreshed_at,
          updated_at = excluded.updated_at`,
     )
@@ -366,6 +379,8 @@ export async function upsertSocialAccount(
       params.accountName,
       params.accessTokenEnc,
       params.expiresAt,
+      params.refreshTokenEnc ?? null,
+      params.refreshExpiresAt ?? null,
       now,
       now,
     )
@@ -378,7 +393,8 @@ export async function getSocialAccount(
 ): Promise<SocialAccountRow | null> {
   return db
     .prepare(
-      `SELECT provider, account_id, account_name, access_token_enc, expires_at, refreshed_at, updated_at
+      `SELECT provider, account_id, account_name, access_token_enc, expires_at,
+              refresh_token_enc, refresh_expires_at, refreshed_at, updated_at
        FROM social_accounts WHERE provider = ?`,
     )
     .bind(provider)
@@ -388,7 +404,8 @@ export async function getSocialAccount(
 export async function listSocialAccounts(db: D1Database): Promise<SocialAccountRow[]> {
   const res = await db
     .prepare(
-      `SELECT provider, account_id, account_name, access_token_enc, expires_at, refreshed_at, updated_at
+      `SELECT provider, account_id, account_name, access_token_enc, expires_at,
+              refresh_token_enc, refresh_expires_at, refreshed_at, updated_at
        FROM social_accounts ORDER BY provider ASC`,
     )
     .all<SocialAccountRow>();

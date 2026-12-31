@@ -38,6 +38,8 @@ class PublishJobPayload:
     caption: str
     photos: list[PublishMediaItem]
     videos: list[PublishMediaItem]
+    tiktok_mode: str = "inbox"
+    tiktok_privacy_level: str = "SELF_ONLY"
 
 
 @dataclass(frozen=True)

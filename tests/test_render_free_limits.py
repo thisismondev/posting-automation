@@ -244,11 +244,16 @@ class TestRenderFreePlanHardening(unittest.TestCase):
                 self.assertIn("Koneksi Meta Berhasil", r_meta.text)
                 self.assertEqual(r_meta.headers.get("cache-control"), "no-store")
 
-                # 2. GET /oauth/threads/callback diteruskan ke Worker
+                # 2. GET /oauth/threads/callback & /oauth/tiktok/callback diteruskan ke Worker
                 r_th = client.get(
                     f"http://127.0.0.1:{port}/oauth/threads/callback?code=TH_SECRET_99&state=st_th"
                 )
                 self.assertEqual(r_th.status_code, 200)
+
+                r_tt = client.get(
+                    f"http://127.0.0.1:{port}/oauth/tiktok/callback?code=TT_SECRET_77&state=st_tt"
+                )
+                self.assertEqual(r_tt.status_code, 200)
 
                 # 3. POST /oauth/meta/deauthorize diteruskan ke Worker
                 r_deauth = client.post(
@@ -259,22 +264,33 @@ class TestRenderFreePlanHardening(unittest.TestCase):
                 self.assertEqual(r_deauth.status_code, 200)
                 self.assertTrue(r_deauth.json()["ok"])
 
+                # 3b. Halaman legal publik (/privacy, /terms, /data-deletion) diteruskan ke Worker
+                r_privacy = client.get(f"http://127.0.0.1:{port}/privacy")
+                self.assertEqual(r_privacy.status_code, 200)
+                r_terms = client.get(f"http://127.0.0.1:{port}/terms")
+                self.assertEqual(r_terms.status_code, 200)
+
                 # 4. Path di luar whitelist tetap 404 (bukan open proxy)
                 r_unknown = client.get(f"http://127.0.0.1:{port}/oauth/arbitrary")
                 self.assertEqual(r_unknown.status_code, 404)
 
-            self.assertEqual(len(received), 3)
+            self.assertEqual(len(received), 6)
             self.assertEqual(received[0]["path"], "/oauth/meta/callback?code=SUPER_SECRET_CODE&state=st_abc")
             self.assertEqual(received[0]["secret"], "cb-secret-oauth")
             self.assertEqual(received[0]["proxy"], "render")
             self.assertEqual(received[1]["path"], "/oauth/threads/callback?code=TH_SECRET_99&state=st_th")
-            self.assertEqual(received[2]["body"], "signed_request=xyz")
+            self.assertEqual(received[2]["path"], "/oauth/tiktok/callback?code=TT_SECRET_77&state=st_tt")
+            self.assertEqual(received[3]["body"], "signed_request=xyz")
+            self.assertEqual(received[4]["path"], "/privacy")
+            self.assertEqual(received[5]["path"], "/terms")
 
             # Pastikan OAuth code tidak bocor ke stdout log Render
             logs = captured_stdout.getvalue()
             self.assertNotIn("SUPER_SECRET_CODE", logs)
             self.assertNotIn("TH_SECRET_99", logs)
+            self.assertNotIn("TT_SECRET_77", logs)
             self.assertIn("/oauth/meta/callback?<redacted>", logs)
+            self.assertIn("/oauth/tiktok/callback?<redacted>", logs)
 
             # 5. Upstream mati -> balas 502 HTML ramah + instruksi fallback paste-URL
             upstream.shutdown()
